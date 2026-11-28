@@ -184,17 +184,33 @@ export interface PassContext {
   content: PassContent;
 }
 
+/// What `notifyUpdate` and `pushInputs` mean, for either kind of provider.
+export interface PassPushProvider {
+  /// Push updated content to installed passes where the platform supports
+  ///  it. Resolve only when the platform took the update: an issuer that
+  ///  does not push unchanged content remembers what it pushed, so a push
+  ///  that did not land has to reject (a refused write, a notification
+  ///  that a later try could still deliver), or the pass is left on older
+  ///  content with nothing sent again.
+  notifyUpdate?(ctx: PassContext): Promise<void>;
+  /// OPTIONAL. Whatever decides what `notifyUpdate` would send for this
+  ///  pass beside `ctx.content`: a template or class version, a language,
+  ///  the message it would attach. An issuer that does not push unchanged
+  ///  content counts this with the content, so a change here is pushed too.
+  ///  Return something JSON can carry; `Uint8Array` values are compared by
+  ///  their bytes.
+  pushInputs?(ctx: PassContext): unknown | Promise<unknown>;
+}
+
 /// One wallet platform. The issuer calls every provider when it builds a
 ///  manifest, and calls `notifyUpdate` when a token's pass content changed
 ///  (for example on a PassUpdate event).
-export interface PassFormatProvider {
+export interface PassFormatProvider extends PassPushProvider {
   /// The manifest format key, for example "apple" or "google".
   readonly format: string;
   /// Return the acquisition URL for this platform. MAY be short-lived (a
   ///  Save to Google Wallet JWT) or a capability URL the provider serves.
   acquisitionUrl(ctx: PassContext): Promise<string>;
-  /// Push updated content to installed passes where the platform supports it.
-  notifyUpdate?(ctx: PassContext): Promise<void>;
 }
 
 /// A pass file the issuer serves itself.
@@ -207,10 +223,9 @@ export interface PassFile {
 /// A platform whose pass is a file (Apple's .pkpass). The issuer hosts the
 ///  download at a rotating capability URL it owns, so the provider never has
 ///  to host or rotate download links: rotation stays in one place.
-export interface PassFileProvider {
+export interface PassFileProvider extends PassPushProvider {
   readonly format: string;
   passFile(ctx: PassContext): Promise<PassFile>;
-  notifyUpdate?(ctx: PassContext): Promise<void>;
 }
 
 /// Either kind of delivery provider.

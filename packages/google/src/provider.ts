@@ -93,7 +93,8 @@ export interface GoogleFormatProviderOptions {
   ///  and does not receive later PATCHes, so onError should alert.
   fatLinkFallback?: boolean;
   /// Non-fatal failures: a superseded object that could not be expired, a
-  ///  REST failure that fell back to a fat link, a message that did not send.
+  ///  REST failure that fell back to a fat link, a message that did not send
+  ///  (`notifyUpdate` then also rejects, where a later try could send it).
   onError?(error: Error, where: string): void;
 }
 
@@ -320,6 +321,11 @@ export function googleFormatProvider(opts: GoogleFormatProviderOptions): GoogleF
       return client.saveUrl({ origins: opts.origins, classes: [cls], objects: [object], ttlSeconds: opts.ttlSeconds });
     },
 
+    // Rejects when the object did not land, or its message did not and a
+    // later try still can (after `onError` was told), so that a caller which
+    // remembers what it pushed, as the issuer does, sends the update again
+    // and does not count it as made. A message Google refused for good (a
+    // 400, say) is reported and not thrown: sending it again changes nothing.
     async notifyUpdate(ctx: PassContext): Promise<void> {
       const { object, ok } = await sync(ctx);
       if (!ok) throw new Error(`Google object ${object.resource.id} could not be updated`);
@@ -337,15 +343,35 @@ export function googleFormatProvider(opts: GoogleFormatProviderOptions): GoogleF
         // Past Google's notification limit the notifying message is refused
         // whole. Google's own advice is to send it as TEXT: the words still
         // reach the card, without the notification, and the caller is told.
-        if (!msg?.notify || !isNotifyQuotaError(err)) return report(err, `setMessages ${object.resource.id}`);
+        if (!msg?.notify || !isNotifyQuotaError(err)) {
+          report(err, `setMessages ${object.resource.id}`);
+          if (isTransient(err)) throw err;
+          return;
+        }
         try {
           await client.setMessages(type, object.resource.id, [{ ...msg, notify: false }], { expiresAt });
         } catch (again) {
           report(err, `notify quota exceeded for ${object.resource.id}: the TEXT write failed too`);
-          return report(again, `setMessages ${object.resource.id}`);
+          report(again, `setMessages ${object.resource.id}`);
+          if (isTransient(again)) throw again;
+          return;
         }
         report(err, `notify quota exceeded for ${object.resource.id}: message sent as TEXT`);
       }
+    },
+
+    // What decides the object and its message beside the content: the
+    // options the object is built from, and the message `notifyUpdate`
+    // would set now. A reminder that depends on the time, or on anything
+    // else the content does not show, is then a change like any other.
+    pushInputs(ctx: PassContext) {
+      return {
+        classSuffix: opts.classSuffix,
+        language: opts.language ?? null,
+        unhostedImages: opts.unhostedImages ?? null,
+        view: opts.view ?? null,
+        message: (!ctx.content.voided && opts.messageFor?.(ctx)) || null,
+      };
     },
 
     async rotate(serial: string): Promise<void> {

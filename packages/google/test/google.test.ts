@@ -486,10 +486,26 @@ describe("googleFormatProvider", () => {
     const id = (first.payload.genericObjects as Array<{ id: string }>)[0]!.id;
     g.refuseNotify(429, quota, true);
     const before = g.messages.length;
-    await p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Lapsing" })));
+    // And notifyUpdate rejects: the message is on no card, and a later try can put it there.
+    await expect(p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Lapsing" })))).rejects.toThrow(/answered 503/);
     expect(g.messages.length).toBe(before);
     expect(errors.some((e) => /sent as TEXT/.test(e))).toBe(false);
     expect(errors).toEqual([`notify quota exceeded for ${id}: the TEXT write failed too`, `setMessages ${id}`]);
+  });
+
+  it("says what decides the object and its message beside the content, the message it would set now included", () => {
+    let lapsesSoon = false;
+    const { p } = setup({
+      language: "en",
+      messageFor: () => (lapsesSoon ? { header: "Last chance", body: "Your pass lapses in 2h.", notify: true } : null),
+    });
+    expect(p.pushInputs!(ctx(OWNER_A))).toEqual({ classSuffix: "collection_v1", language: "en", unhostedImages: null, view: null, message: null });
+    // Time passed: nothing in the content says so, and the message does.
+    lapsesSoon = true;
+    expect(p.pushInputs!(ctx(OWNER_A))).toMatchObject({ message: { header: "Last chance", body: "Your pass lapses in 2h.", notify: true } });
+    // A superseded object takes no reminder.
+    expect(p.pushInputs!(ctx(OWNER_A, content({ voided: true, links: [] })))).toMatchObject({ message: null });
+    expect(setup().p.pushInputs!(ctx(OWNER_A))).toMatchObject({ language: null, message: null });
   });
 
   it("matches only the name Google documents, exactly", () => {
@@ -511,7 +527,11 @@ describe("googleFormatProvider", () => {
       const id = (first.payload.genericObjects as Array<{ id: string }>)[0]!.id;
       g.refuseNotify(status, body);
       const before = g.messages.length;
-      await p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Lapsing" })));
+      // A failure a later try can get past rejects, so the caller sends the
+      // update again; Google's final word (a 400) is reported and no more.
+      const sent = p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Lapsing" })));
+      if (status === 400) await sent;
+      else await expect(sent, String(status)).rejects.toThrow(new RegExp(`answered ${status}`));
       expect(g.messages.length, String(status)).toBe(before);
       expect(errors, String(status)).toEqual([`setMessages ${id}`]);
     }

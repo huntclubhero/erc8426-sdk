@@ -59,7 +59,9 @@ export interface AppleFormatProviderOptions {
   ///  docs/platforms/apple.md). The date is the moment of the supersede, a
   ///  minute back; an earlier `expiresAt` already on the content is kept.
   expireSuperseded?: boolean;
-  /// Called with push outcomes; a push failure never fails the caller.
+  /// Called with push outcomes. A push failure never fails `passFile`,
+  ///  `acquisitionUrl` or `rotate`. `notifyUpdate` rejects, after this was
+  ///  called, when the push did not land where a later one still can.
   onPush?(serial: string, outcomes: PushOutcome[] | Error): void;
 }
 
@@ -73,6 +75,11 @@ export interface AppleFormatProvider extends PassFormatProvider, PassFileProvide
   ///  acquisitionUrl (a new owner rotates the token and pushes the previous
   ///  holder their superseded pass).
   passFile(ctx: PassContext): Promise<PassFile>;
+  /// Store the content and push the serial's devices. The content is stored
+  ///  whatever the push does. Rejects when APNs could not be reached or a
+  ///  device's notification can still be delivered by a later push (see
+  ///  `PushOutcome.retryable`), so that a caller which remembers what it
+  ///  pushed does not count a push that did not land.
   notifyUpdate(ctx: PassContext): Promise<void>;
   /// Routes both the download capability and the PassKit web service.
   handle(request: Request): Promise<Response>;
@@ -209,13 +216,24 @@ export function appleFormatProvider(opts: AppleFormatProviderOptions): AppleForm
     });
   }
 
-  async function push(serial: string): Promise<void> {
-    if (!opts.apns) return;
+  /// Push the serial's registered devices and hand the outcomes to `onPush`.
+  ///  Never throws. Returns the error when the push did not land where a
+  ///  later one still can: APNs could not be reached, or a device got no
+  ///  answer, a 429, a 5xx or a stale provider token (`retryable`). An
+  ///  answer a resend cannot change (an unregistered device, a bad token)
+  ///  is not one: nobody is left waiting for that notification.
+  async function push(serial: string): Promise<Error | undefined> {
+    if (!opts.apns) return undefined;
     try {
       const outcomes = await opts.apns.pushPassUpdate(serial);
       opts.onPush?.(serial, outcomes);
+      const missed = outcomes.filter((o) => !o.ok && o.retryable);
+      if (missed.length === 0) return undefined;
+      return new Error(`APNs push for serial ${serial} did not reach ${missed.length} of ${outcomes.length} device(s): ${missed[0]!.reason ?? missed[0]!.status ?? "no answer"}`);
     } catch (err) {
-      opts.onPush?.(serial, err instanceof Error ? err : new Error(String(err)));
+      const error = err instanceof Error ? err : new Error(String(err));
+      opts.onPush?.(serial, error);
+      return error;
     }
   }
 
@@ -320,9 +338,26 @@ export function appleFormatProvider(opts: AppleFormatProviderOptions): AppleForm
       return downloadUrl(record);
     },
 
+    // The record holds the new content either way, so a device that fetches
+    // gets it. The rejection is for the caller that keeps track of what it
+    // pushed (the issuer does not push unchanged content): a notification
+    // that did not land must not be remembered as one that did.
     async notifyUpdate(ctx: PassContext): Promise<void> {
       await sync(ctx, true);
-      await push(ctx.content.serial);
+      const missed = await push(ctx.content.serial);
+      if (missed) throw missed;
+    },
+
+    // What shapes the pass file beside the content: a change here is a
+    // change in what an installed pass would be given.
+    pushInputs() {
+      return {
+        passTypeIdentifier: opts.passTypeIdentifier,
+        teamIdentifier: opts.teamIdentifier,
+        webServiceURL: webServiceURL ?? null,
+        sharingProhibited: opts.sharingProhibited ?? null,
+        images: opts.images ?? null,
+      };
     },
 
     async rotate(serial: string, content?: PassContent): Promise<string | undefined> {
