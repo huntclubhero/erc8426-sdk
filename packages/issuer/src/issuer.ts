@@ -1353,10 +1353,13 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     try {
       await ledger.settleOwed(key, done);
     } catch (error) {
-      // The update was made. What the ledger still holds for it goes with
-      // the pass's next update, once this turn's time is up at the latest,
-      // and the signal's caller is not told that it failed.
+      // The update was made, and the signal's caller is not told that it
+      // failed. What the ledger still holds for it goes with the pass's next
+      // update once this turn's time is up, which this process makes itself
+      // where nothing comes sooner: one render, and no push of what the
+      // pass already shows.
       onError(error, { operation: "update:owed", tokenId: record.tokenId });
+      arm(record, afterThrow(key), true);
     }
     owed.outcome = "made";
   }

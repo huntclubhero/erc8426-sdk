@@ -3248,11 +3248,13 @@ describe("the rate per pass: a store call that fails, a turn that is held long, 
     expect(fail).toBe(false);
     expect(f.shows()).toEqual(["a", "b"]);
     expect(a.self.errors.map((e) => e.operation)).toEqual(["update:owed"]);
-    // What the ledger still holds goes with the pass's next update, after the turn's time at most.
-    await f.run(INTERVAL_MS + 1000);
+    // The process takes what the ledger still holds off by itself, once that turn's time is up, and pushes nothing for it.
+    await f.run(100_000);
+    expect(await owedMarks(f.base)).toEqual([]);
+    expect(f.shows()).toEqual(["a", "b"]);
     f.shown.state = "c";
     await a.issuer.onPassUpdate(TOKEN_ID);
-    await f.run(100_000);
+    await f.run(INTERVAL_MS + 1000);
     expect(f.shows()).toEqual(["a", "b", "c"]);
     expect(await owedMarks(f.base)).toEqual([]);
   });
