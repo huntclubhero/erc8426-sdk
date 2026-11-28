@@ -1,6 +1,8 @@
 import { after } from "next/server";
 
+import { getEditionRuntime } from "@/lib/edition";
 import { getMemberRuntime } from "@/lib/member";
+import { getRentalRuntime } from "@/lib/rental";
 import { getRuntime, json } from "@/lib/server";
 
 export const runtime = "nodejs";
@@ -16,14 +18,23 @@ async function handle(): Promise<Response> {
   const rt = await getRuntime().catch((e: Error) => e);
   if (rt instanceof Error) return json({ error: "internal_error", message: rt.message }, { status: 500 });
   const result = await rt.sync();
-  // The sweep a cron wants: the owed updates that are due are made now,
-  // whichever instance put them off. What this call put off is waited for
-  // after the response.
-  const owed = await rt.issuer.sendOwed().catch((e: Error) => {
-    console.warn(`[owed updates] ${e.message}`);
-    return undefined;
-  });
-  after(() => rt.issuer.updatesSettled());
+  // The sweep a cron wants, for every issuer the app runs (the pet, and the
+  // edition, member and rental passes where they are configured): the owed
+  // updates that are due are made now, whichever instance left them. What
+  // this call put off is waited for after the response.
+  const others = await Promise.all([getEditionRuntime(), getMemberRuntime(), getRentalRuntime()].map((runtime) => runtime.catch(() => null)));
+  const issuers = [rt.issuer, ...others.flatMap((other) => (other ? [other.issuer] : []))];
+  const sweeps = await Promise.all(
+    issuers.map((issuer) =>
+      issuer.sendOwed().catch((e: Error) => {
+        console.warn(`[owed updates] ${e.message}`);
+        return undefined;
+      }),
+    ),
+  );
+  const swept = sweeps.flatMap((sweep) => (sweep ? [sweep] : []));
+  const owed = swept.length === 0 ? undefined : { made: swept.reduce((n, sweep) => n + sweep.made, 0), left: swept.reduce((n, sweep) => n + sweep.left, 0) };
+  after(() => Promise.all(issuers.map((issuer) => issuer.updatesSettled())));
   // The member pass has no logs to apply: its catch-up is the read over the
   // accounts it issued to, under its own once a minute lease.
   const member = await getMemberRuntime()

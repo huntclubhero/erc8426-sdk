@@ -9,7 +9,7 @@ import { redisApplePassStore, redisGoogleObjectStore, upstashKv } from "./kv";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
-import { getRuntime, type Runtime } from "./server";
+import { getRuntime, owedAtStart, type Runtime } from "./server";
 
 /// The member pass: the "go dark and come back" case of the ERC-1155 binding
 /// draft, as a third issuer in the same app (its own contract, its own path
@@ -202,7 +202,10 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
     render,
   });
 
-  if (config.watchers) watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 });
+  if (config.watchers) {
+    watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 });
+    owedAtStart(issuer);
+  }
 
   const passOf = async (account: Address) => {
     const record = await issuer.stores.passes.get(passKeyFor(id, account));

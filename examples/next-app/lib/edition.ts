@@ -22,7 +22,7 @@ import { allowSpend } from "./limits";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
-import { getRuntime, owedAfter, type Runtime } from "./server";
+import { getRuntime, owedAfter, owedAtStart, type Runtime } from "./server";
 
 /// The ERC-1155 edition: a second issuer in the same app, for the working
 /// draft of the ERC-1155 binding. It shares the chain client, the store, the
@@ -471,6 +471,7 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
   if (config.watchers) {
     watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 });
     watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 });
+    owedAtStart(issuer);
   }
 
   // Serverless catch-up, in the order of what matters.

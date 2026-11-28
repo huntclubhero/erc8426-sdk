@@ -296,6 +296,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
   if (config.watchers) {
     watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 });
     watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 });
+    owedAtStart(issuer);
   }
 
   // Serverless catch-up: the same two hooks, driven from the logs between a
@@ -347,12 +348,13 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
 /// and push passes without a cron.
 ///
 /// The issuer updates a pass at most once per interval and puts a faster
-/// signal off to the end of it. The update is marked as owed in the pass
-/// record, so it is never lost with the function, and two things here make
-/// it: `owedAfter` (every request) makes the ones that fell due, whichever
-/// instance put them off, and then stays for the ones this function put
-/// off itself, at most one interval, so a second care inside ten seconds
-/// reaches the pass ten seconds on and not at the next request.
+/// signal off to the end of it. The update is marked as owed in the store,
+/// beside the pass record, so it is never lost with the function, and two
+/// things here make it: `owedAfter` (every request) makes the ones that
+/// fell due, whichever instance left them, and then stays for the ones
+/// this function put off itself, at most one interval, so a second care
+/// inside ten seconds reaches the pass ten seconds on and not at the next
+/// request.
 export function syncAfter(rt: Runtime): void {
   if (rt.config.watchers) return;
   after(() =>
@@ -368,6 +370,14 @@ export function syncAfter(rt: Runtime): void {
 export async function owedAfter(issuer: Issuer): Promise<void> {
   await issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
   await issuer.updatesSettled();
+}
+
+/// On a long-running host (watchers on) the issuer's own timers make the
+/// updates it puts off. What the process before this one left owed (a
+/// restart inside a pass's ten seconds, or in the middle of an update) is
+/// made once, here, when the issuer starts.
+export function owedAtStart(issuer: Issuer): void {
+  void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
 }
 
 export function json(body: unknown, init: ResponseInit = {}): Response {
