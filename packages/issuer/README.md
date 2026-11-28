@@ -199,9 +199,31 @@ await issuer.onPassUpdate(fromTokenId, toTokenId); // inclusive range
 
 Pass the log's block where you have it. A log from the block the current pass is dated with, or an earlier one, is then set aside: a seller who bought back and claimed again does not lose the new pass to the log of the first sale, delivered late. Without the block every log acts.
 
+`onPassUpdate` renders and pushes within the rate per pass (next section). On a host that stops the function with its response, hand `issuer.updatesSent()` to the platform once the hooks have run.
+
 A lagging watcher degrades hygiene, never authorization: the fresh read refuses the previous owner's links until rotation catches up.
 
 Burns. A burn emits both `Transfer` to the zero address and `PassUpdate`, so either hook may see it first. `onTransfer(id, from, zeroAddress)` treats it as a burn, and `onPassUpdate` takes a fresh `ownerOf` read before rendering and treats a token with no owner the same way. Either way the holder's installed passes are pushed as voided and every link and download is retired, and `render` is never called for the dead token (it would read a token that no longer exists). Pass `renderBurned` to choose what the voided card says. `onPassUpdate` also rotates when the read finds the token held by someone the pass was not issued to (a transfer no watcher has seen), so it never pushes a new owner's state to the previous holder's pass. Only a nonexistent-token revert or a zero owner counts as burned; any other revert is a failed read. A read that cannot be taken is reported through `onError` and `onPassUpdate` throws `IssuerError` `read_failed` after processing the rest of the range; nothing is rendered for that token.
+
+## Rate per pass
+
+A signal says a pass may have changed: a `PassUpdate` or `BatchPassUpdate` that names its token, an action's `notifyUpdate`, or, under the ERC-1155 binding, a transfer that changed its account's balance. Each one costs the issuer a render and a push for every pass it concerns, and the contract decides who can cause one. So the issuer keeps the renders and pushes of each pass within a rate, as the spec asks (Pass Issuer requirements), and this is the rate it documents:
+
+- **One update per pass per `updateRate.intervalSeconds`, default 10.** The first signal is rendered at once. A signal that arrives less than the interval after the pass's last render is not rendered then. Every signal that arrives inside the interval is answered by one render when it ends, and that render reads the state as it is then, so the newest state always reaches the pass. Ten signals for one pass in one block cost two renders, not ten.
+- **No push of unchanged content.** The issuer keeps a SHA-256 digest of the content it last pushed to the pass (in the pass record, and never the content, which carries the capability links) and does not push content with that digest again. What is compared is what `render` returned, so an image given as a URL is compared by its URL, and art that changes behind an unchanged URL is not seen: put a version in the URL (`updatedAt` moves with every signal) where a signal should always reach the device. The first update of a card is always pushed, and a push that a provider did not take is not remembered, so the next signal sends the content again. What pushes without change cost one deployment is in [docs/deployment-notes.md](../../docs/deployment-notes.md), item 23.
+- **For each pass, and never a count.** The rate lives in the pass's own record: per token under ERC-721, per id and account under ERC-1155, so two holders of one id do not wait on each other. Nothing is counted, so no number of signals uses anything up, and a new holder's card starts with none of the card before it.
+- **Never held back:** the update that supersedes a pass (a transfer, a new owner's claim, the owner's rotation), retires it (a burn, a lost holding) or takes it dark, and the one that brings a dark pass back. The fresh read is taken for every signal whatever the rate says, so a burn or a transfer that only a `PassUpdate` reports is acted on at once.
+
+The update at the end of an interval waits on a timer in the process that received the signal. A long-running process needs nothing more. A host that stops a function once its response is sent, and a script that is about to exit, does one thing after the signals are in: `await issuer.updatesSent()`, or hands it to the platform (Next.js `after(() => issuer.updatesSent())`, Workers `ctx.waitUntil(issuer.updatesSent())` once the handler has answered). It resolves when every update owed at that moment has been made, at most one interval later. The timer by itself does not keep a Node process alive; awaiting `updatesSent` does. An owed update whose fresh read cannot be taken is reported through `onError` and tried again an interval later, three times in all, then left to the pass's next signal.
+
+With more than one instance it is still one rate, since it lives in the pass record: a signal that reaches another instance inside the interval is held there too, and of two instances that owe the same update one makes it. There is no compare and set on a record, so two instances that take a pass's turn within the same few milliseconds both render, which costs a second render and, where the content changed, a second push of it. The same goes for the digest: a write from another instance can put an older one back, which costs a push of content the pass already shows, or, if the content has meanwhile gone back to exactly what that older digest names, holds that one change until the pass's next signal.
+
+```ts
+createIssuer({ ...config, updateRate: { intervalSeconds: 60 } }); // another interval
+createIssuer({ ...config, updateRate: false });                   // off
+```
+
+Off, every signal renders and pushes, changed or not, as 0.5.3 and earlier did. A test or a script that runs days of chain time in seconds usually wants that, or awaits `issuer.updatesSent()` after each step.
 
 ## Stores
 
@@ -303,7 +325,7 @@ Cloudflare Workers KV is eventually consistent and has no atomic read and delete
 
 ## API
 
-- `createIssuer(options)` returns `{ config, stores, chain, handler, route, passUri, challengeUri, issueChallenge, authorize, rotate, onTransfer, onPassUpdate, capabilityLinksFor }`.
+- `createIssuer(options)` returns `{ config, stores, chain, handler, route, passUri, challengeUri, issueChallenge, authorize, rotate, onTransfer, onPassUpdate, updatesSent, capabilityLinksFor }`.
 - Providers: core's `PassDeliveryProvider`, either a `PassFormatProvider` (returns an acquisition URL) or a `PassFileProvider` (`passFile(ctx)` returns the file bytes and the issuer serves them at a rotating capability URL). `domain` must equal `baseUrl`'s host, because clients refuse to sign a challenge for any other domain.
 - `ActionError(status, code, message?)`: throw from `execute` to refuse with a chosen status (never 403).
 - `issuer.rotate(tokenId)` rotates programmatically with the same effect as the route (the caller authorizes). `authorize`, `publicClientChainReader`, `publicClientSignatureVerifier`, `eoaSignatureVerifier`, `memoryStores`, `kvStores`, `memoryKv`, `toNodeHandler`, `expressMiddleware` are exported for custom wiring.

@@ -239,6 +239,25 @@ export interface ResolvedRepeatConfig {
   store?: RepeatStore;
 }
 
+/// The rate each pass is updated at (Pass Issuer requirements: "keep the
+///  renders and pushes for each pass within a rate it documents, coalescing
+///  signals that arrive faster, however many arrive and whoever causes
+///  them"). A signal is a `PassUpdate` or `BatchPassUpdate` that names the
+///  pass's token, an action's `notifyUpdate`, or, under the ERC-1155
+///  binding, a transfer that changed its account's balance.
+export interface UpdateRateConfig {
+  /// The shortest time between two renders of one pass for a signal, in
+  ///  seconds. Default 10. The first signal is rendered at once; signals
+  ///  that arrive inside the interval are answered together by one render
+  ///  when it ends, which reads the state as it is then, so the newest state
+  ///  always reaches the pass.
+  intervalSeconds?: number;
+}
+
+export interface ResolvedUpdateRateConfig {
+  intervalSeconds: number;
+}
+
 export interface CorsConfig {
   /// "*" or an explicit allowlist of origins (scheme://host[:port]).
   origins: "*" | string[];
@@ -354,6 +373,17 @@ export interface IssuerConfig {
   ///  refusing it. On by default with a 30 second window; `false` turns it
   ///  off, so every presentation is judged on its own.
   repeat?: RepeatConfig | false;
+  /// The rate per pass. On by default: each pass is rendered for a signal
+  ///  at most once per `intervalSeconds` (default 10), signals that arrive
+  ///  faster are coalesced into one render at the end of the interval, and
+  ///  content that is the same as the last content pushed to the pass is
+  ///  not pushed again. The rate is kept for each pass (per token under
+  ///  ERC-721, per id and account under ERC-1155), in the pass record, and
+  ///  is never a count: no number of signals uses anything up. The update
+  ///  that supersedes, retires or takes dark a pass is outside it and is
+  ///  sent at once. `false` switches all of it off: every signal renders
+  ///  and pushes, changed or not, as 0.5.3 and earlier did.
+  updateRate?: UpdateRateConfig | false;
 }
 
 export interface ResolvedIssuerConfig {
@@ -384,6 +414,7 @@ export interface ResolvedIssuerConfig {
   maxBatchRange: number;
   rateLimit: ResolvedRateLimitConfig;
   repeat: ResolvedRepeatConfig | false;
+  updateRate: ResolvedUpdateRateConfig | false;
 }
 
 /// An origin in its canonical serialization (lowercase scheme and host, no
@@ -511,6 +542,7 @@ export function resolveConfig(config: IssuerConfig): ResolvedIssuerConfig {
   const maxBatchRange = positiveInt("maxBatchRange", config.maxBatchRange, 10_000);
   const rateLimit = resolveRateLimit(config.rateLimit);
   const repeat = resolveRepeat(config.repeat);
+  const updateRate = resolveUpdateRate(config.updateRate);
 
   const capability: CapabilityConfig = config.capability ?? { enabled: false };
   if (capability.enabled && config.mode !== "gated") {
@@ -615,7 +647,16 @@ export function resolveConfig(config: IssuerConfig): ResolvedIssuerConfig {
     maxBatchRange,
     rateLimit,
     repeat,
+    updateRate,
   };
+}
+
+export const DEFAULT_UPDATE_INTERVAL_SECONDS = 10;
+
+function resolveUpdateRate(config: UpdateRateConfig | false | undefined): ResolvedUpdateRateConfig | false {
+  if (config === false) return false;
+  if (config !== undefined && (typeof config !== "object" || config === null)) throw new IssuerConfigError("updateRate must be { intervalSeconds } or false");
+  return { intervalSeconds: positiveInt("updateRate.intervalSeconds", config?.intervalSeconds, DEFAULT_UPDATE_INTERVAL_SECONDS) };
 }
 
 export const DEFAULT_REPEAT_WINDOW_SECONDS = 30;

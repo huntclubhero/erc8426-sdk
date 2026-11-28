@@ -62,6 +62,9 @@ export const claimAction = (o: StakingIssuerOptions): ActionDefinition => ({
 ///  where the owner confirms the transaction in their own wallet.
 export function createStakingIssuer(o: StakingIssuerOptions): Issuer {
   return createIssuer({
+    // The demo plays days of chain time in seconds, so the rate per pass is
+    // off: each step shows its own push (see the README).
+    updateRate: false,
     domain: o.domain,
     baseUrl: o.baseUrl,
     chainId: o.chain.publicClient.chain.id,

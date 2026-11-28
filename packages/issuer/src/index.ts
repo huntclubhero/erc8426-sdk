@@ -15,6 +15,7 @@ export { isPassFileProvider, type PassDeliveryProvider, type PassFile, type Pass
 export {
   DEFAULT_RATE_LIMITS,
   DEFAULT_REPEAT_WINDOW_SECONDS,
+  DEFAULT_UPDATE_INTERVAL_SECONDS,
   IssuerConfigError,
   MAINNET_CHAIN_IDS,
   isKnownMainnet,
@@ -36,6 +37,8 @@ export {
   type ResolvedIssuerConfig,
   type ResolvedRateLimitConfig,
   type ResolvedRepeatConfig,
+  type ResolvedUpdateRateConfig,
+  type UpdateRateConfig,
 } from "./config.js";
 export {
   RepeatCoalescer,

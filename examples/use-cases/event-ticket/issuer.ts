@@ -47,6 +47,9 @@ export interface TicketIssuerOptions {
 ///  contract checks a ticket in once, and only before the show ends.
 export function createTicketIssuer(o: TicketIssuerOptions): Issuer {
   return createIssuer({
+    // The demo plays days of chain time in seconds, so the rate per pass is
+    // off: each step shows its own push (see the README).
+    updateRate: false,
     domain: o.domain,
     baseUrl: o.baseUrl,
     chainId: o.chain.publicClient.chain.id,

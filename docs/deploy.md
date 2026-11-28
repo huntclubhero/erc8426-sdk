@@ -24,18 +24,20 @@ So the cost to plan for is one signature per registered device per real change, 
 - Push a collection-wide change in batches, at a rate the host signs comfortably. Measure one `buildPkpass` on the production host first; the time depends on the key, the images and the CPU.
 - Give images as bytes, or serve their URLs from somewhere fast and close: a slow image origin is paid on every build.
 - A superseded pass is rebuilt on every fetch unless the device sends the superseded pass's own tag in `If-None-Match` (a retired token is never answered 304 on `If-Modified-Since` alone). Plan for one build per old device per push, and pushes to superseded registrations stop after `SUPERSEDED_PUSH_WINDOW_MS`.
-- Do not push when nothing changed. `notifyUpdate` always pushes; call it for real changes only. ERC-8426 asks an issuer not to push unchanged content, because a platform can throttle updates for an issuer that does.
+- Do not push when nothing changed. The provider's `notifyUpdate` always pushes, so call it for real changes only. `@erc8426/issuer` does that for you: it calls `notifyUpdate` at most once per pass per interval, and not at all for content it has already pushed to the pass (Rate per pass in its [README](../packages/issuer/README.md)). ERC-8426 asks an issuer not to push unchanged content, because a platform can throttle updates for an issuer that does.
 
 ## Next.js on Vercel
 
 ```ts
 // app/wallet-pass/[...path]/route.ts
+import { after } from "next/server";
 import { issuer } from "@/lib/issuer";
 export const runtime = "nodejs"; // Apple signing and APNs need Node APIs
-export const GET = issuer.handler;
-export const POST = issuer.handler;
-export const HEAD = issuer.handler;
-export const OPTIONS = issuer.handler;
+function handle(request: Request) {
+  after(() => issuer.updatesSent()); // see "Owed updates" below
+  return issuer.handler(request);
+}
+export { handle as GET, handle as POST, handle as HEAD, handle as OPTIONS };
 ```
 
 ```ts
@@ -49,6 +51,7 @@ export const DELETE = apple.webService;
 
 - **Stores:** Upstash Redis (or Vercel KV, which is Upstash) through `kvStores`; the issuer README has the ten-line adapter. Use Postgres or Redis for the Apple and Google stores.
 - **Events:** serverless functions cannot hold a `watchTransfers` subscription. Use an indexer webhook (below), or a Vercel Cron job that reads `Transfer`, `PassUpdate` and `BatchPassUpdate` logs since the last processed block and calls the same hooks.
+- **Owed updates:** the issuer answers a signal that arrives inside a pass's interval with one update when the interval ends (its rate per pass, 10 seconds by default), on a timer, and a function that is stopped with its response never runs it. In every route that reaches the issuer (the catch-all above, a webhook, a cron job), keep the function until those updates are made: `after(() => issuer.updatesSent())` from `next/server`, which runs once the response is sent. It waits one interval at most, and not at all when nothing is owed.
 - **Secrets:** Vercel environment variables, marked sensitive. Base64 PEM files to keep their newlines intact. `linkSecret` (the example reads `ISSUER_LINK_SECRET`) is one of them: 32+ bytes, the same on every instance, required in production; the links are derived from it, so a store dump yields none.
 - **APNs:** the client reuses its HTTP/2 session within a warm instance; a cold start reconnects once. That is fine at pass-update volumes. Each push is sent once by default, and a serverless function has no queue of its own: a lost supersede push leaves the old pass stale until the device next fetches. Record failed outcomes from `onPush` and push the serial again from a cron job or a queue (see "A lost push" in the [Apple notes](platforms/apple.md)).
 - **Preview deployments:** Apple only calls `https` web services on public hosts, so test device updates on a deployed preview, not localhost.
@@ -91,6 +94,7 @@ export default app;
 - **Apple needs Node.** `@erc8426/apple` uses `node:http2` for APNs, and pass signing uses `node-forge` over Node buffers. Workers do not provide `node:http2`. Run the Apple provider and web service on a Node host, or run the whole issuer there if you serve Apple passes.
 - **Google on Workers** uses `jose` (Web Crypto) and `node:crypto` helpers; it should run under the `nodejs_compat` flag but has not been verified there.
 - **Events:** a Cron Trigger that reads logs since the last block, or an indexer webhook into a Worker route.
+- **Owed updates:** as on Vercel, a Worker is stopped with its response. Once the issuer has answered, `ctx.waitUntil(issuer.updatesSent())` (in Hono, `c.executionCtx.waitUntil`), so the update a signal was put off to is still made.
 
 ## Indexer webhooks
 
@@ -121,3 +125,4 @@ export async function POST(req: Request) {
 - `onTransfer` is idempotent and does nothing for a token it never issued, so redelivery is safe. Give it the log's block: a log delivered late, from before the block the current pass is dated with, then changes nothing (without the block it would retire the pass of a seller who bought back and claimed again).
 - A missed or late webhook degrades hygiene, never authorization: the fresh ownership read refuses the previous owner's links until rotation catches up. Still, backfill after an outage (for example with `@erc8426/client`'s `getPassUpdates` and a `Transfer` log query from the last processed block).
 - Answer quickly and let the provider retry on failure; pushes that fail are reported through the issuer's `onError`, not thrown.
+- Several `PassUpdate` logs for one pass in one delivery cost one render then and one when the pass's interval ends, not one each (the issuer's rate per pass). On a serverless host that later update needs the function to stay: hand `issuer.updatesSent()` to `after` or `waitUntil` once the hooks have run, and still answer the provider at once.

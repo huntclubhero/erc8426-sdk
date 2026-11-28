@@ -37,5 +37,5 @@ Requirements: Foundry's `anvil` (`~/.foundry/bin/anvil`, or set `ANVIL_PATH`), a
 ## Reading the output
 
 - `ok` is an expected success; `refused` is an expected refusal with the status and reason; `FAILED` is a broken expectation.
-- `push` lines show what an installed pass would receive. `(VOIDED)` marks a superseded or revoked pass.
+- `push` lines show what an installed pass would receive. `(VOIDED)` marks a superseded or revoked pass. Every demo issuer sets `updateRate: false`: the demos play days of chain time in seconds of real time, and with the issuer's rate per pass on (one update per pass per 10 seconds, the default) the pushes of steps that are days apart in the story would be folded into one. Leave the rate on in a deployment.
 - `indexer:` lines show chain events reaching the issuer.

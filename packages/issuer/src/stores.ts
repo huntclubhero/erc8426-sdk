@@ -117,6 +117,20 @@ export interface PassRecord {
   updatedAt: number;
   /// Unix seconds of the last rotation, or of creation.
   rotatedAt: number;
+  /// The rate per pass (`updateRate`): epoch milliseconds of the last time
+  ///  this pass was rendered for a signal. The next signal is rendered at
+  ///  once when the interval has passed since, and at the end of the
+  ///  interval otherwise. Kept in the record so the rate is one rate for
+  ///  the pass on every instance. Removed with the serial (a new card is
+  ///  not held back by what the card before it was sent), and when the
+  ///  pass goes dark or has its acquisition URLs replaced.
+  renderedAt?: number;
+  /// SHA-256 (lowercase hex) of the content last pushed to this serial as
+  ///  an update, when every provider took it. Content with the same digest
+  ///  is not pushed again. A digest and never the content: the content
+  ///  carries the pass's capability links, and a read of the store alone
+  ///  yields none. Removed when `renderedAt` is.
+  pushedDigest?: string;
 }
 
 export interface PassStore {
