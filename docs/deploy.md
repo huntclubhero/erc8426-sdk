@@ -78,11 +78,13 @@ app.listen(3000);
 watchTransfers({ client: publicClient, issuer });
 watchPassUpdates({ client: publicClient, issuer });
 await issuer.sendOwed(); // updates the process before this one put off and did not make
+// More than one instance on the store, or one that can stop without another starting: sweep every few minutes too.
+setInterval(() => void issuer.sendOwed().catch((e) => console.warn(e)), 5 * 60_000).unref();
 ```
 
 With the APNs client's `retry` off, which is the default, a lost supersede push leaves an installed pass stale until the device next fetches; a queue-backed caller should push a supersede again when `onPush` reports a `retryable` outcome.
 
-A long-running process is the best home for this SDK: watchers hold their subscriptions, APNs keeps one session open, in-memory caches (Google access tokens, parsed keys) stay warm, and the timers of the rate per pass make the updates it puts off. Call `await issuer.sendOwed()` once at start, for what the process before this one left owed. Run more than one instance only with shared stores. `http.createServer(toNodeHandler(issuer))` works without Express.
+A long-running process is the best home for this SDK: watchers hold their subscriptions, APNs keeps one session open, in-memory caches (Google access tokens, parsed keys) stay warm, and the timers of the rate per pass make the updates it puts off, trying again by themselves where a call on the store failed (after one interval and then longer, an hour at most between tries). What they cannot make is an update another process left. Call `await issuer.sendOwed()` once at start, for what the process before this one left owed, and every few minutes as well where more than one instance shares the store or one can stop without another starting in its place: the updates a stopped instance put off are made by the next sweep, and otherwise wait for the pass's next signal. Run more than one instance only with shared stores. `http.createServer(toNodeHandler(issuer))` works without Express.
 
 ## Cloudflare Workers and Hono
 

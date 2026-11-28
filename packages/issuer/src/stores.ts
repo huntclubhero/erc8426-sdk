@@ -461,6 +461,7 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
   // more render when the sweep finds it, and under the pass's key alone it
   // goes with that pass's next update. Neither loses an update whose `owe`
   // resolved.
+  const OWED_REMOVED_AT_ONCE = 16;
   const owedAllKey = `${ns}owed`;
   const owedKey = (key: string) => `${ns}owed:${key}`;
   // A pass key holds no "|" (a token id in decimal, or that, a colon and an
@@ -535,7 +536,15 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
               return (await kv.setMembers!(owedKey(key))).map(String);
             },
             async settleOwed(key: string, marks: string[]) {
-              await Promise.all(marks.flatMap((mark) => [kv.setRemove!(owedKey(key), mark), kv.setRemove!(owedAllKey, owedMember(key, mark))]));
+              // A few at a time, in the order given: an update that answers
+              // a thousand signals of one interval removes two thousand
+              // members, and all at once they would be as many requests to
+              // the store in one moment.
+              for (let at = 0; at < marks.length; at += OWED_REMOVED_AT_ONCE) {
+                await Promise.all(
+                  marks.slice(at, at + OWED_REMOVED_AT_ONCE).flatMap((mark) => [kv.setRemove!(owedKey(key), mark), kv.setRemove!(owedAllKey, owedMember(key, mark))]),
+                );
+              }
             },
             async owed() {
               const byKey = new Map<string, string[]>();
