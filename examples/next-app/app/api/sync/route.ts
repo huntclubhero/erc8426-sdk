@@ -7,6 +7,14 @@ import { getRuntime, json } from "@/lib/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// The sweeps run before the response and `updatesSettled` after it, all
+// within this limit. `updatesSettled` waits an interval at most, then for
+// one try at each update this call put off: a read, a render and a push,
+// each given up at `updateRate.timeoutSeconds` (30 by default). A function
+// stopped at the limit in the middle of an update loses nothing: the update
+// stays owed, its turn runs out (95 s by default) and the next sweep makes
+// it. Raise this where the plan allows, or lower `timeoutSeconds`, to have
+// it made in this call.
 export const maxDuration = 60;
 
 /// Serverless stand-in for the chain watchers: applies Transfer and

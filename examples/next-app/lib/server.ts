@@ -373,11 +373,16 @@ export async function owedAfter(issuer: Issuer): Promise<void> {
 }
 
 /// On a long-running host (watchers on) the issuer's own timers make the
-/// updates it puts off. What the process before this one left owed (a
-/// restart inside a pass's ten seconds, or in the middle of an update) is
-/// made once, here, when the issuer starts.
+/// updates it puts off, and try again where a call on the store failed.
+/// What another process left owed (the one before this one, stopped inside
+/// a pass's ten seconds or in the middle of an update; another instance on
+/// the same Redis that stopped) is made here: once when the issuer starts,
+/// and every five minutes after. The interval does not keep the process
+/// alive.
 export function owedAtStart(issuer: Issuer): void {
-  void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
+  const sweep = () => void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
+  sweep();
+  setInterval(sweep, 5 * 60_000).unref?.();
 }
 
 export function json(body: unknown, init: ResponseInit = {}): Response {
