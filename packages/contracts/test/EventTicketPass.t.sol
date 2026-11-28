@@ -173,14 +173,14 @@ contract EventTicketPassTest is Test {
     /// ERC-8426: an account without standing in a token cannot cause a
     ///  signal that names it for the fee of a transaction. The range names
     ///  every ticket of the show, so a stranger, the door and a holder of one
-    ///  ticket are all refused, and nothing is emitted.
+    ///  ticket are all refused. The signal is still the issuer's to send,
+    ///  once.
     function test_OnlyIssuerEndsShow() public {
         _mint(fan);
         _mint(fan2);
         vm.warp(endsAt);
         bytes32 role = tix.ISSUER_ROLE();
         address[3] memory callers = [stranger, door, fan];
-        vm.recordLogs();
         for (uint256 i = 0; i < callers.length; i++) {
             vm.expectRevert(
                 abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role)
@@ -188,8 +188,10 @@ contract EventTicketPassTest is Test {
             vm.prank(callers[i]);
             tix.endShow(showId);
         }
-        assertEq(vm.getRecordedLogs().length, 0);
-        assertFalse(tix.show(showId).ended);
+        vm.expectEmit(false, false, false, true, address(tix));
+        emit BatchPassUpdate(1, 2);
+        vm.prank(admin);
+        tix.endShow(showId);
     }
 
     /// The administrator's grant is what gives another account the call.
