@@ -342,10 +342,18 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
 
 /// On serverless hosts (no watchers), catch up with the chain after the
 /// response is sent, so transfers made outside this app still rotate links
-/// and push passes without a cron.
+/// and push passes without a cron. Then stay until the issuer has made the
+/// updates it put off to the end of a pass's interval (its rate per pass):
+/// they wait on a timer, and a function stopped with its response never
+/// runs one.
 export function syncAfter(rt: Runtime): void {
   if (rt.config.watchers) return;
-  after(() => rt.sync().then(() => undefined, (e: Error) => console.warn(`[sync] ${e.message}`)));
+  after(() =>
+    rt
+      .sync()
+      .then(() => undefined, (e: Error) => console.warn(`[sync] ${e.message}`))
+      .then(() => rt.issuer.updatesSent()),
+  );
 }
 
 export function json(body: unknown, init: ResponseInit = {}): Response {

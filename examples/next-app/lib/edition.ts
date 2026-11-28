@@ -563,8 +563,15 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
   return { rt, edition, issuer, apple, currentProposal, ballot, announce, proposalGate, sync };
 }
 
-/// On serverless hosts (no watchers), catch up after the response is sent.
+/// On serverless hosts (no watchers), catch up after the response is sent,
+/// then stay until the issuer has made the updates it put off to the end of
+/// a pass's interval (see syncAfter in lib/server.ts).
 export function editionSyncAfter(ed: EditionRuntime): void {
   if (ed.rt.config.watchers) return;
-  after(() => ed.sync().then(() => undefined, (e: Error) => console.warn(`[edition sync] ${e.message}`)));
+  after(() =>
+    ed
+      .sync()
+      .then(() => undefined, (e: Error) => console.warn(`[edition sync] ${e.message}`))
+      .then(() => ed.issuer.updatesSent()),
+  );
 }

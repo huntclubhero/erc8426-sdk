@@ -1,3 +1,5 @@
+import { after } from "next/server";
+
 import { getMemberRuntime } from "@/lib/member";
 import { getRuntime, json } from "@/lib/server";
 
@@ -14,6 +16,9 @@ async function handle(): Promise<Response> {
   const rt = await getRuntime().catch((e: Error) => e);
   if (rt instanceof Error) return json({ error: "internal_error", message: rt.message }, { status: 500 });
   const result = await rt.sync();
+  // A pass the issuer rendered less than its interval ago gets its update
+  // when the interval ends: stay until then.
+  after(() => rt.issuer.updatesSent());
   // The member pass has no logs to apply: its catch-up is the read over the
   // accounts it issued to, under its own once a minute lease.
   const member = await getMemberRuntime()

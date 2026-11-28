@@ -1,3 +1,5 @@
+import { after } from "next/server";
+
 import { getRentalRuntime } from "@/lib/rental";
 import { json } from "@/lib/server";
 
@@ -14,7 +16,11 @@ async function handle(request: Request): Promise<Response> {
     return json({ error: "internal_error", message: (e as Error).message }, { status: 500 });
   }
   if (!rental) return json({ error: "not_found", message: "No rental is configured" }, { status: 404 });
-  return rental.issuer.handler(request);
+  const r = rental;
+  // On serverless hosts, stay until the issuer has made the updates it put
+  // off to the end of a pass's interval (see syncAfter in lib/server.ts).
+  if (!r.rt.config.watchers) after(() => r.issuer.updatesSent());
+  return r.issuer.handler(request);
 }
 
 export { handle as GET, handle as POST, handle as HEAD, handle as OPTIONS };
