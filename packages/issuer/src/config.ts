@@ -247,15 +247,25 @@ export interface ResolvedRepeatConfig {
 ///  binding, a transfer that changed its account's balance.
 export interface UpdateRateConfig {
   /// The shortest time between two renders of one pass for a signal, in
-  ///  seconds. Default 10. The first signal is rendered at once; signals
-  ///  that arrive inside the interval are answered together by one render
-  ///  when it ends, which reads the state as it is then, so the newest state
-  ///  always reaches the pass.
+  ///  whole seconds, from 1 to 86400 (a day). Default 10. The first signal
+  ///  is rendered at once; signals that arrive inside the interval are
+  ///  answered together by one render when it ends, which reads the state
+  ///  as it is then, so the newest state always reaches the pass.
   intervalSeconds?: number;
+  /// Push content that is the same as the last content pushed to the pass.
+  ///  Default false: "A Pass Issuer SHOULD NOT push to a pass whose content
+  ///  is unchanged". The issuer can only compare what it can see (what
+  ///  `render` returned and what each provider's `pushInputs` adds), so set
+  ///  this where what a pass shows changes with nothing there to say so,
+  ///  art behind a fixed URL for example. The rate is kept either way. It
+  ///  is a switch of its own because the two rules fail differently: the
+  ///  rate can only make an update late, and this one can leave it out.
+  pushUnchanged?: boolean;
 }
 
 export interface ResolvedUpdateRateConfig {
   intervalSeconds: number;
+  pushUnchanged: boolean;
 }
 
 export interface CorsConfig {
@@ -377,12 +387,14 @@ export interface IssuerConfig {
   ///  at most once per `intervalSeconds` (default 10), signals that arrive
   ///  faster are coalesced into one render at the end of the interval, and
   ///  content that is the same as the last content pushed to the pass is
-  ///  not pushed again. The rate is kept for each pass (per token under
-  ///  ERC-721, per id and account under ERC-1155), in the pass record, and
-  ///  is never a count: no number of signals uses anything up. The update
-  ///  that supersedes, retires or takes dark a pass is outside it and is
-  ///  sent at once. `false` switches all of it off: every signal renders
-  ///  and pushes, changed or not, as 0.5.3 and earlier did.
+  ///  not pushed again (`pushUnchanged: true` pushes it all the same). The
+  ///  rate is kept for each pass (per token under ERC-721, per id and
+  ///  account under ERC-1155), in the pass record, and is never a count: no
+  ///  number of signals uses anything up. An update that was put off is
+  ///  marked in the record, so any instance can make it (`sendOwed`). The
+  ///  update that supersedes, retires or takes dark a pass is outside the
+  ///  rate and is sent at once. `false` switches all of it off: every
+  ///  signal renders and pushes, changed or not, as 0.5.3 and earlier did.
   updateRate?: UpdateRateConfig | false;
 }
 
@@ -652,11 +664,20 @@ export function resolveConfig(config: IssuerConfig): ResolvedIssuerConfig {
 }
 
 export const DEFAULT_UPDATE_INTERVAL_SECONDS = 10;
+/// The longest interval `updateRate` takes: a day. A pass that is updated
+///  less often than that is not being kept current, and the timer an owed
+///  update waits on cannot hold much more (2^31 ms, under 25 days).
+export const MAX_UPDATE_INTERVAL_SECONDS = 86_400;
 
 function resolveUpdateRate(config: UpdateRateConfig | false | undefined): ResolvedUpdateRateConfig | false {
   if (config === false) return false;
-  if (config !== undefined && (typeof config !== "object" || config === null)) throw new IssuerConfigError("updateRate must be { intervalSeconds } or false");
-  return { intervalSeconds: positiveInt("updateRate.intervalSeconds", config?.intervalSeconds, DEFAULT_UPDATE_INTERVAL_SECONDS) };
+  if (config !== undefined && (typeof config !== "object" || config === null)) throw new IssuerConfigError("updateRate must be { intervalSeconds, pushUnchanged } or false");
+  const intervalSeconds = positiveInt("updateRate.intervalSeconds", config?.intervalSeconds, DEFAULT_UPDATE_INTERVAL_SECONDS);
+  if (intervalSeconds > MAX_UPDATE_INTERVAL_SECONDS) {
+    throw new IssuerConfigError(`updateRate.intervalSeconds must be at most ${MAX_UPDATE_INTERVAL_SECONDS} (a day), got ${intervalSeconds}`);
+  }
+  if (config?.pushUnchanged !== undefined && typeof config.pushUnchanged !== "boolean") throw new IssuerConfigError("updateRate.pushUnchanged must be true or false");
+  return { intervalSeconds, pushUnchanged: config?.pushUnchanged ?? false };
 }
 
 export const DEFAULT_REPEAT_WINDOW_SECONDS = 30;

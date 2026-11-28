@@ -241,22 +241,32 @@ export interface Issuer {
   ///  The render and the push are kept within the rate per pass
   ///  (`updateRate`): a pass rendered less than the interval ago is
   ///  rendered again when the interval ends and not now, and content the
-  ///  pass was already pushed is not pushed again. The fresh read is taken
-  ///  for every signal all the same, so a burn or an unobserved transfer is
-  ///  acted on at once.
+  ///  pass was already pushed is not pushed again. A pass that is put off
+  ///  is marked in its record (`PassRecord.owedSince`) before this returns,
+  ///  so its update does not depend on this process. The fresh read is
+  ///  taken for every signal all the same, so a burn or an unobserved
+  ///  transfer is acted on at once.
   onPassUpdate(fromTokenId: string | number | bigint, toTokenId?: string | number | bigint): Promise<PassUpdateSummary>;
-  /// Resolves once every update this process owes when it is called has
-  ///  been made. A signal that arrives inside a pass's interval
-  ///  (`updateRate`) is owed an update when the interval ends, and that
-  ///  update waits on a timer in this process, so a long-running process
-  ///  needs nothing else. A host that stops a function once its response
-  ///  is sent (serverless, Workers) awaits this before it returns, or hands
-  ///  it to `waitUntil`, and so does a script before it exits: the timer
-  ///  does not keep a process alive, this does. The wait is at most the
-  ///  interval. An update whose fresh read could not be taken is reported
-  ///  through `onError` and tried again an interval later, three times in
-  ///  all; the later tries are not waited for.
-  updatesSent(): Promise<void>;
+  /// The sweep. Make every update that is owed and whose pass's interval
+  ///  has ended, on this store, whichever process put it off: a function
+  ///  that was stopped, an instance that was restarted. Call it from a cron
+  ///  on a host with no long-running process, and once at start (or from a
+  ///  timer) on one that has: there this process's own timers make the
+  ///  updates it puts off, and the sweep makes the ones left by a process
+  ///  before it. One pass at a time, each with its fresh read first, and
+  ///  never before its interval has ended, so calling it often costs one
+  ///  read of the owed list. Needs `PassStore.owed` (IssuerConfigError
+  ///  without it). Resolves to `{ made: 0, left: 0 }` with the rate off.
+  sendOwed(): Promise<OwedSummary>;
+  /// Resolves when this process has no timer left for an owed update: each
+  ///  has been made, or was found made already, or could not be made (which
+  ///  goes to `onError`, and the pass stays owed in its record). The wait
+  ///  is at most one interval and the limit of a render and a push. A
+  ///  timer does not keep a process alive; awaiting this does. For a script
+  ///  that should not exit with an update still to make, and for a
+  ///  serverless function that wants the update out before it stops and
+  ///  not at the next sweep (`after(() => issuer.updatesSettled())`).
+  updatesSettled(): Promise<void>;
   /// The token's current capability action links, keyed by action. Empty
   ///  when the token has no record yet or the capability configuration is off.
   ///  ERC-1155 binding: `account` names whose pass.
@@ -323,19 +333,37 @@ export interface IssuerInternals {
 
 type RotationReason = "transfer" | "claim" | "owner_request";
 
-/// A render a signal was put off to (the rate per pass): the card it is
-///  owed to, and the render it was put off behind (`PassRecord.renderedAt`
-///  as it was then).
-interface OwedUpdate {
-  serial: string;
-  behind: number;
+/// One try at an update that was put off (the timer, or the sweep).
+///  `waiting` is set where the try found it was not the pass's turn.
+interface OwedTry {
+  waiting?: true;
 }
 
-/// What two renders of a pass are compared by: SHA-256 of the content as
-///  JSON, image bytes included. An image given as a URL is compared by its
-///  URL.
-async function contentDigest(content: PassContent): Promise<string> {
-  return sha256Hex(JSON.stringify(content, (_key, value: unknown) => (value instanceof Uint8Array ? Array.from(value) : value)));
+/// What `Issuer.sendOwed` did.
+export interface OwedSummary {
+  /// Passes whose owed update was made, or that turned out to need none
+  ///  (retired, superseded or taken dark since).
+  made: number;
+  /// Passes still owed an update after this run: their interval has not
+  ///  ended yet, or the read or the render failed again.
+  left: number;
+}
+
+/// What two updates of a pass are compared by: SHA-256 of the value as
+///  JSON, with every `Uint8Array` in it (image bytes) replaced by its own
+///  SHA-256. The bytes are hashed, never written out as text. An image
+///  given as a URL is compared by its URL.
+async function digestOf(value: unknown): Promise<string> {
+  const blobs: Uint8Array[] = [];
+  // `this[key]` and not the value handed in: a Node Buffer has a toJSON,
+  // which would have turned it into an array of numbers by now.
+  const json = JSON.stringify(value, function (this: Record<string, unknown>, key: string, handed: unknown) {
+    const raw = this[key];
+    return raw instanceof Uint8Array ? { "\u0000bytes": blobs.push(raw) - 1 } : handed;
+  });
+  const hex = (digest: ArrayBuffer) => Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  const digests = await Promise.all(blobs.map(async (blob) => hex(await crypto.subtle.digest("SHA-256", blob as Uint8Array<ArrayBuffer>))));
+  return sha256Hex(`${json}\n${digests.join("\n")}`);
 }
 
 /// True under NODE_ENV=production and nothing else. Guarded so the issuer
@@ -785,28 +813,84 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // emitted for the token". Only this field, on the stored record and in
   // the pass's turn: a record in hand was read before other awaits, and
   // written back whole it would undo what `refresh` wrote meanwhile.
-  // Returns the record as stored, or null where there is none or `only`
-  // says it is not the pass that was meant.
+  // `updatedAt` is in whole seconds, so the signals of one second after the
+  // first write nothing. Returns the record as stored, or null where there
+  // is none or `only` says it is not the pass that was meant.
   function touch(key: string, only: (stored: PassRecord) => boolean = () => true): Promise<PassRecord | null> {
     return inTurn(key, async () => {
       const stored = await stores.passes.get(key);
       if (!stored || !only(stored)) return null;
-      stored.updatedAt = Math.max(nowSeconds(), stored.updatedAt);
-      await stores.passes.put(stored);
+      const moved = Math.max(nowSeconds(), stored.updatedAt);
+      if (moved !== stored.updatedAt) {
+        stored.updatedAt = moved;
+        await stores.passes.put(stored);
+      }
       return stored;
     });
   }
 
   // What the rate keeps on a record belongs to one card and to what that
   // card was last sent as an update. A new serial is a new card, which has
-  // been sent nothing: its first update is not held back by the signals of
-  // the card before it. A pass that goes dark is told so outside the rate,
-  // and told again when it comes back, so the content it was sent before
-  // says nothing about what it shows after; nothing is kept while it is
-  // dark.
+  // been sent nothing and is owed nothing: its first update is not held
+  // back by the signals of the card before it. A pass that goes dark is
+  // told so outside the rate, and told again when it comes back, so the
+  // content it was sent before says nothing about what it shows after;
+  // nothing is kept while it is dark.
   function forgetUpdates(record: PassRecord): void {
     delete record.renderedAt;
+    delete record.owedSince;
     delete record.pushedDigest;
+  }
+
+  const rate = config.updateRate;
+  const intervalMs = rate ? rate.intervalSeconds * 1000 : 0;
+  // `renderedAt` is in whole seconds, rounded up, so a wait can run up to a
+  // second past the interval. Longer than that, the stamp is from a clock
+  // that runs ahead of this one.
+  const LONGEST_WAIT_MS = intervalMs + 1000;
+  // How long until a pass may be rendered for a signal again, by its record.
+  const dueIn = (stored: PassRecord) => (stored.renderedAt === undefined ? 0 : stored.renderedAt * 1000 + intervalMs - now());
+  const issuedLive = (stored: PassRecord) => stored.lastIssuedTo !== null && !stored.dark;
+
+  // A render or a push that has not settled after this long is given up, so
+  // that one call that never answers (a socket left open, a provider that
+  // hangs) holds its pass, and what waits behind that pass, no longer. The
+  // work itself cannot be called off: a push given up may still land.
+  const UPDATE_LIMIT_MS = 30_000;
+  type Timer = { ref?(): unknown; unref?(): unknown };
+  function settlesInTime<T>(what: string, work: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} did not settle within ${UPDATE_LIMIT_MS / 1000} s`)), UPDATE_LIMIT_MS);
+        (timer as Timer).unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  // A pass store that hands back only the members it knows (a table with
+  // named columns) loses what the rate keeps. The rate is then not kept at
+  // all, which is safe (every signal is rendered and pushed, as before
+  // there was a rate), and the operator is told once.
+  const warning = options.onWarning ?? ((message: string) => console.warn(message));
+  let storeWarned = false;
+  function storeDoesNotKeep(member: string): void {
+    if (storeWarned) return;
+    storeWarned = true;
+    warning(
+      `[erc8426/issuer] the pass store did not hand back PassRecord.${member}, which the rate per pass (updateRate) keeps in the record: every signal is rendered and pushed until it does. A PassStore must store the record whole.`,
+    );
+  }
+
+  // What an update is compared by: the account, the content, and whatever
+  // each provider says decides its push beside the content (`pushInputs`:
+  // a template, a language, the message it would set).
+  async function pushDigest(ctx: PassContext): Promise<string> {
+    const inputs = await Promise.all(
+      pushers().map(async (p) => [p.format, typeof p.pushInputs === "function" ? await p.pushInputs(ctx) : null] as const),
+    );
+    return digestOf([ctx.owner, ctx.content, inputs]);
   }
 
   // The rate per pass (Pass Issuer requirements), in one place. Every
@@ -817,14 +901,24 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // that arrive faster, however many arrive and whoever causes them":
   //  - A pass is rendered for a signal at most once per interval. The first
   //    signal is rendered at once. One that arrives inside the interval is
-  //    owed a render when the interval ends (see `owe`), and every signal
-  //    that arrives meanwhile is answered by that same render. It reads the
-  //    state as it is then, so the newest state is what reaches the pass.
+  //    put off: the record is marked as owed an update (`owedSince`), and
+  //    one render when the interval ends answers every signal that arrived
+  //    meanwhile. It reads the state as it is then, so the newest state is
+  //    what reaches the pass.
+  //  - The mark is in the store before the signal's caller is answered, and
+  //    it stays until a render that began after the signal has completed.
+  //    So the update does not depend on this process: its timer is the
+  //    fast path (see `owe`), and where the process is gone, the pass's
+  //    next signal or `sendOwed` on any instance makes the update. A render
+  //    that throws or does not settle leaves the pass owed in the same way.
   //  - "SHOULD NOT push to a pass whose content is unchanged": content with
   //    the digest of the last content pushed is rendered and not pushed.
-  //    The first update of a card is always pushed: its copies were
-  //    acquired at different moments, and only a push tells the issuer
-  //    what all of them show.
+  //    The digest only ever names content every provider took: a push that
+  //    was refused or did not settle, or content with no digest, removes
+  //    it, so the next update is pushed whatever it renders. The first
+  //    update of a card is always pushed: its copies were acquired at
+  //    different moments, and only a push tells the issuer what all of
+  //    them show. `pushUnchanged` switches the comparison off.
   //  - Nothing is counted, so nothing runs out: "SHOULD NOT bound them by a
   //    count kept for each token, since one account can fill a count for a
   //    token before another account claims". What is kept is the time of
@@ -839,45 +933,29 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // both render, which costs a second render (and a second push of the
   // same content, where it changed). A whole record written by another
   // instance between a read and a write here can likewise put an older
-  // digest back: that costs a push of content the pass already shows, or,
-  // where the content has since gone back to exactly what the older digest
-  // names, holds that change until the pass's next signal. Within this
-  // process a signal writes the record only in the pass's turn, on the
-  // record as stored (see `touch`), so one signal does not do that to
-  // another.
+  // digest back, or take the owed mark off: the first costs a push of
+  // content the pass already shows, or, where the content has since gone
+  // back to exactly what the older digest names, holds that change until
+  // the pass's next signal; the second leaves the update to the timer of
+  // the process that put it off. Within this process a signal writes the
+  // record only in the pass's turn, on the record as stored (see `touch`),
+  // so one signal does not do that to another.
   //
-  // `owed`: this is the render a signal was put off to. It is not put off
-  // again, and it is left out where the record shows a render after the
-  // one it was put off behind (another instance got there first) or
-  // another card.
-  async function refresh(record: PassRecord, holder: Address, owed?: OwedUpdate): Promise<void> {
-    const rate = config.updateRate;
-    if (!rate) return notify(record, holder, false, "update");
-    if (pushers().length === 0 || (owed && owed.serial !== record.serial)) return;
+  // `owed`: this is not a signal but an update one was put off to (the
+  // timer, or the sweep). It marks nothing, since the mark it came for
+  // stands, and it is told when it was not the pass's turn.
+  async function refresh(record: PassRecord, holder: Address, owed?: OwedTry): Promise<void> {
+    if (pushers().length === 0) return;
     const key = passRecordKey(record);
-    const intervalMs = rate.intervalSeconds * 1000;
-    const live = (stored: PassRecord | null): stored is PassRecord =>
-      stored !== null && stored.serial === record.serial && stored.lastIssuedTo !== null && !stored.dark;
-    const turn = await inTurn(key, async () => {
-      const stored = await stores.passes.get(key);
-      if (!live(stored)) return null;
-      if (owed) {
-        if ((stored.renderedAt ?? 0) > owed.behind) return null;
-      } else if (stored.renderedAt !== undefined) {
-        // Never longer than one interval, whatever a record written under
-        // another instance's clock says.
-        const wait = Math.min(stored.renderedAt + intervalMs - now(), intervalMs);
-        if (wait > 0) return { wait, behind: stored.renderedAt };
-      }
-      stored.renderedAt = now();
-      await stores.passes.put(stored);
-      return { wait: 0, behind: stored.renderedAt };
-    });
-    if (!turn) return;
-    if (turn.wait > 0) return owe(record, turn.wait, turn.behind);
-    // One update of a pass at a time, in the order the turns were taken, so
-    // an older render is never pushed after a newer one.
-    await inTurn(`update:${key}`, async () => {
+    const ctxOf = (content: PassContent): PassContext => ({ token: token(record.tokenId), owner: holder, content });
+    // Still the card that was rendered: not superseded, retired or taken
+    // dark since. A dark pass is dark only because of the content the
+    // platform holds for it, so live content rendered before it went dark
+    // is never sent after.
+    const live = (stored: PassRecord | null): stored is PassRecord => stored !== null && stored.serial === record.serial && issuedLive(stored);
+
+    if (!rate) {
+      // No rate: every signal is rendered and pushed, changed or not.
       let content: PassContent;
       try {
         content = await renderContent(record, holder, false);
@@ -885,19 +963,116 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         onError(error, { operation: "update:render", tokenId: record.tokenId });
         return;
       }
-      // Content that cannot be digested is pushed, as every update was.
-      const digest = await contentDigest(content).catch(() => undefined);
-      // Superseded, retired or taken dark while it was rendered: that push
-      // was the pass's last word.
       const current = await stores.passes.get(key);
-      if (!live(current) || (digest !== undefined && current.pushedDigest === digest)) return;
-      // A push that a provider did not take is not remembered, so the next
-      // signal sends the content again.
-      if (!(await send({ token: token(record.tokenId), owner: holder, content }, "update")) || digest === undefined) return;
+      if (!live(current)) return;
+      await send(ctxOf(content), "update");
+      // What a run with the rate on left in the record says nothing of
+      // this push: it goes, so that switching the rate on again does not
+      // compare against it.
+      if (current.renderedAt !== undefined || current.owedSince !== undefined || current.pushedDigest !== undefined) {
+        await inTurn(key, async () => {
+          const stored = await stores.passes.get(key);
+          if (!live(stored)) return;
+          forgetUpdates(stored);
+          await stores.passes.put(stored);
+        });
+      }
+      return;
+    }
+
+    const turn = await inTurn(key, async () => {
+      const stored = await stores.passes.get(key);
+      if (!live(stored)) return null;
+      let wait = dueIn(stored);
+      if (wait > 0) {
+        // Inside the interval: the signal is put off, and the record says so.
+        let marked = owed !== undefined || stored.owedSince === stored.renderedAt;
+        if (wait > LONGEST_WAIT_MS) {
+          // Stamped by a clock that runs ahead of this one. The pass is
+          // held one interval from now, not until that clock's time comes.
+          stored.renderedAt = Math.ceil(now() / 1000);
+          wait = dueIn(stored);
+          marked = false;
+        }
+        if (marked) return { wait };
+        stored.owedSince = stored.renderedAt;
+        await stores.passes.put(stored);
+        // An update that is put off lives in this mark. A store that does
+        // not hand it back cannot be given one: the pass is rendered now.
+        const kept = await stores.passes.get(key);
+        if (kept?.owedSince === stored.owedSince && kept?.renderedAt === stored.renderedAt) return { wait };
+        storeDoesNotKeep(kept?.renderedAt === stored.renderedAt ? "owedSince" : "renderedAt");
+      }
+      // This render answers every signal up to now. The mark, if there is
+      // one, stays until the render has completed (see below).
+      const mark = stored.owedSince;
+      stored.renderedAt = Math.ceil(now() / 1000);
+      await stores.passes.put(stored);
+      return { wait: 0, mark };
+    });
+    if (!turn) return;
+    if (turn.wait > 0) {
+      if (owed) owed.waiting = true;
+      return owe(record, turn.wait);
+    }
+    const answered = turn.mark;
+
+    // One update of a pass at a time, in the order the turns were taken, so
+    // an older render is never pushed after a newer one.
+    await inTurn(`update:${key}`, async () => {
+      let content: PassContent;
+      try {
+        content = await settlesInTime("the render", renderContent(record, holder, false));
+      } catch (error) {
+        onError(error, { operation: "update:render", tokenId: record.tokenId });
+        // Not made: the pass is owed this update, at the end of the
+        // interval this try began.
+        await inTurn(key, async () => {
+          const stored = await stores.passes.get(key);
+          if (!live(stored) || stored.owedSince !== undefined) return;
+          stored.owedSince = stored.renderedAt;
+          await stores.passes.put(stored);
+        });
+        owe(record, intervalMs);
+        return;
+      }
+      const ctx = ctxOf(content);
+      // No digest (the comparison is off, or the content cannot be given
+      // one): pushed, as every update was before there was a rate.
+      const digest = rate.pushUnchanged ? undefined : await pushDigest(ctx).catch(() => undefined);
+      // The mark comes off only where no signal was put off since this
+      // render's turn was taken: one that was is behind this render, which
+      // may have read the state before that signal's change.
+      const made = (stored: PassRecord): boolean => {
+        if (stored.owedSince === undefined || stored.owedSince !== answered) return false;
+        delete stored.owedSince;
+        return true;
+      };
+      const push = await inTurn(key, async () => {
+        const stored = await stores.passes.get(key);
+        if (!live(stored)) return false;
+        if (stored.renderedAt === undefined) storeDoesNotKeep("renderedAt");
+        if (digest === undefined || stored.pushedDigest !== digest) return true;
+        // Unchanged: the update is made with nothing to send.
+        if (made(stored)) await stores.passes.put(stored);
+        return false;
+      });
+      if (!push) return;
+      const taken = await settlesInTime("the push", send(ctx, "update")).catch((error: unknown) => {
+        onError(error, { operation: "update:push", tokenId: record.tokenId });
+        return false;
+      });
       await inTurn(key, async () => {
         const stored = await stores.passes.get(key);
         if (!live(stored)) return;
-        stored.pushedDigest = digest;
+        // Only what every provider took is remembered as pushed. After a
+        // push that was refused or given up, or one with no digest, what
+        // the copies show is not known, and the next update is pushed.
+        const pushed = taken ? digest : undefined;
+        const answeredNow = made(stored);
+        if (!answeredNow && stored.pushedDigest === pushed) return;
+        if (pushed === undefined) delete stored.pushedDigest;
+        else stored.pushedDigest = pushed;
         await stores.passes.put(stored);
       });
     });
@@ -911,9 +1086,9 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // pass's next update is pushed whatever it renders.
   async function renderForRequest(record: PassRecord, owner: Address): Promise<PassContent> {
     const content = await renderContent(record, owner, false);
-    if (!config.updateRate) return content;
+    if (!rate || rate.pushUnchanged) return content;
     const key = passRecordKey(record);
-    const digest = await contentDigest(content).catch(() => undefined);
+    const digest = await pushDigest({ token: token(record.tokenId), owner, content }).catch(() => undefined);
     await inTurn(key, async () => {
       const stored = await stores.passes.get(key);
       if (!stored || stored.serial !== record.serial || stored.pushedDigest === undefined || stored.pushedDigest === digest) return;
@@ -923,57 +1098,132 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     return content;
   }
 
-  // The updates this process owes: for each pass, one render at the end of
-  // its interval, which answers every signal that arrived inside it. A
-  // timer, since no later signal has to come: without it the last signal
-  // of a burst would be dropped, and the pass would go on showing what the
-  // first one found. The render runs the pass's whole update again, the
-  // fresh read first. Nobody is waiting on that read to hear that it
-  // failed (the signal was answered when it arrived), so where it cannot
-  // be taken the update stays owed and is tried again an interval later,
-  // OWED_ATTEMPTS times in all; after that it is left to the pass's next
-  // signal, as a signal whose own read failed is.
+  // The fast path for an update that was put off: a timer in this process,
+  // for the end of the pass's interval. The update itself is owed by the
+  // record (`owedSince`), not by this timer, so nothing is lost with the
+  // process: see `sendOwed`. When the timer runs it takes the pass's whole
+  // update again, the fresh read first, and the rate decides as it does for
+  // a signal (the pass may have been rendered by another instance since,
+  // and then nothing is left to do).
   //
-  // One for each card and each render it is behind, and kept until it has
-  // been made. A signal that arrives while an owed update is being made is
-  // behind that update's own render, which may have read the state before
-  // the signal's change: it is owed the next one.
+  // One timer for each pass. After it has run, the record says what is
+  // left: nothing, or a signal that arrived while the update was being
+  // made, which is owed the next one, or the same update still, where the
+  // read could not be taken or the render failed. Nobody is waiting to hear
+  // of that failure (the signal was answered when it arrived), so it is
+  // tried again an interval later, OWED_ATTEMPTS times in all, and after
+  // that left to the pass's next signal and to `sendOwed`.
   //
   // The timer does not keep a process alive by itself where the runtime
   // can say so (Node, Bun): a script that is done exits, as it did before
-  // there was a rate. `updatesSent` waits for what is owed, and holds the
-  // process for as long as it is awaited.
+  // there was a rate. `updatesSettled` waits for what this process has a
+  // timer for, and holds the process for as long as it is awaited.
   const OWED_ATTEMPTS = 3;
-  type Timer = { ref?(): unknown; unref?(): unknown };
-  const owing = new Map<string, { made: Promise<void>; timer: Timer }>();
-  function owe(record: PassRecord, waitMs: number, behind: number, attempt = 1): void {
-    const key = `${record.serial}:${behind}`;
+  const owing = new Map<string, { settled: Promise<void>; timer: Timer }>();
+  // One at a time, as a BatchPassUpdate's passes and the sweep's are taken:
+  // the passes a batch put off fall due together, and their renders and
+  // pushes would otherwise all start at once.
+  let paying: Promise<void> = Promise.resolve();
+  function owe(pass: Pick<PassRecord, "tokenId" | "account">, waitMs: number, attempt = 1): void {
+    const key = passRecordKey(pass);
     if (owing.has(key)) return;
-    const { tokenId, account } = record;
-    const owed: OwedUpdate = { serial: record.serial, behind };
-    const pay = async () => {
-      let failed = true;
-      try {
-        if (is1155) {
-          await refreshAccount(tokenId, account!, owed);
-          failed = false;
-        } else {
-          failed = (await refreshToken(tokenId, owed)) === "failed";
-        }
-      } catch (error) {
-        onError(error, { operation: "update:read", tokenId });
-      } finally {
-        owing.delete(key);
-      }
-      if (failed && attempt < OWED_ATTEMPTS && config.updateRate) owe(record, config.updateRate.intervalSeconds * 1000, behind, attempt + 1);
-    };
     let timer!: Timer;
-    const made = new Promise<void>((resolve) => {
+    const settled = new Promise<void>((resolve) => {
       // Resolved whatever `pay` does: nothing is listening for a throw.
-      timer = setTimeout(() => void pay().then(resolve, resolve), waitMs) as Timer;
+      const run = () => void (paying = paying.then(() => pay(key, pass.tokenId, pass.account, attempt)).then(resolve, resolve));
+      timer = setTimeout(run, Math.min(Math.max(waitMs, 0), LONGEST_WAIT_MS)) as Timer;
     });
     timer.unref?.();
-    owing.set(key, { made, timer });
+    owing.set(key, { settled, timer });
+  }
+
+  // Make the update of one owed pass, if it is still owed. Throws when the
+  // fresh read could not be taken (ERC-1155), as the signal's own path does.
+  async function makeOwed(tokenId: string, account: Address | undefined): Promise<OwedTry> {
+    const tried: OwedTry = {};
+    if (is1155) await refreshAccount(tokenId, account!, tried);
+    else await refreshToken(tokenId, tried);
+    return tried;
+  }
+
+  async function pay(key: string, tokenId: string, account: Address | undefined, attempt: number): Promise<void> {
+    let before: PassRecord | null = null;
+    let tried: OwedTry = {};
+    try {
+      before = await stores.passes.get(key);
+      // Made already, by a signal or by another instance, or the card is gone.
+      if (!before || before.owedSince === undefined) return;
+      tried = await makeOwed(tokenId, account);
+    } catch (error) {
+      onError(error, { operation: "update:read", tokenId });
+    } finally {
+      owing.delete(key);
+    }
+    const after = await stores.passes.get(key);
+    if (!before || !after || after.owedSince === undefined || !issuedLive(after)) return;
+    const wait = dueIn(after) > 0 ? dueIn(after) : intervalMs;
+    // A signal was put off since this try began (it found this timer
+    // still set, and set none): it is owed the next update.
+    if (after.owedSince !== before.owedSince) return owe(after, wait);
+    if (tried.waiting) {
+      // Not this pass's turn. A wait of under a second is this timer a
+      // moment early (`renderedAt` is rounded up): it is set again. A
+      // longer one is a render another instance, or a signal here, has
+      // just begun: the mark is that render's to take off, and its
+      // process's to try again.
+      if (dueIn(after) <= 1000) owe(after, wait, attempt);
+      return;
+    }
+    // Not made: the read could not be taken, the render failed, or the
+    // read found nothing to render for now. The same update is still owed.
+    if (attempt < OWED_ATTEMPTS) owe(after, wait, attempt + 1);
+  }
+
+  // The sweep: make every owed update whose turn has come, whichever
+  // process put it off. See `Issuer.sendOwed`.
+  async function sendOwed(): Promise<OwedSummary> {
+    const summary: OwedSummary = { made: 0, left: 0 };
+    if (!rate) return summary;
+    if (typeof stores.passes.owed !== "function") {
+      throw new IssuerConfigError(
+        "sendOwed needs a pass store with owed(): it lists the records whose owedSince is set, so that an update put off by a process that is gone can be found (memoryStores and kvStores provide it)",
+      );
+    }
+    for (const key of await stores.passes.owed()) {
+      const stored = await stores.passes.get(key);
+      if (!stored || stored.owedSince === undefined || !issuedLive(stored)) continue;
+      const wait = dueIn(stored);
+      if (wait > 0 && wait <= LONGEST_WAIT_MS) {
+        // Not its turn yet. Where this process lives that long, its timer
+        // makes it; otherwise the next sweep does.
+        owe(stored, wait);
+        summary.left++;
+        continue;
+      }
+      try {
+        await makeOwed(stored.tokenId, stored.account);
+      } catch (error) {
+        onError(error, { operation: "update:read", tokenId: stored.tokenId });
+      }
+      const after = await stores.passes.get(key);
+      if (after && after.owedSince !== undefined && issuedLive(after)) summary.left++;
+      else summary.made++;
+    }
+    return summary;
+  }
+
+  // What `updatesSettled` waits for, at most: one interval for the timer,
+  // and a render and a push that each run to their limit.
+  const SETTLE_LIMIT_MS = LONGEST_WAIT_MS + 2 * UPDATE_LIMIT_MS;
+  async function updatesSettled(): Promise<void> {
+    const until = Date.now() + SETTLE_LIMIT_MS;
+    // A timer that ran before its pass's turn sets the next one, so look
+    // again until none is left.
+    while (owing.size > 0 && Date.now() < until) {
+      const waiting = [...owing.values()];
+      for (const { timer } of waiting) timer.ref?.();
+      await Promise.all(waiting.map(({ settled }) => settled));
+    }
   }
 
   // Retire every link and download token the record holds and mint fresh
@@ -1553,9 +1803,9 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // first: a burn emits PassUpdate too, and a transfer no watcher has seen
   // yet must not push the new owner's state to the previous holder's pass.
   // "failed" when a read could not be taken (reported through onError):
-  // nothing was rendered. `owed`: this is the update a signal inside the
-  // interval was put off to (see `owe`); that signal moved `updatedAt`.
-  async function refreshToken(id: string, owed?: OwedUpdate): Promise<"none" | "updated" | "failed" | "burned" | "rotated"> {
+  // nothing was rendered. `owed`: this is the update a signal was put off
+  // to (see `owe` and `sendOwed`); that signal moved `updatedAt`.
+  async function refreshToken(id: string, owed?: OwedTry): Promise<"none" | "updated" | "failed" | "burned" | "rotated"> {
     // updatedAt SHOULD change whenever PassUpdate is emitted for the token.
     let record = owed ? await stores.passes.get(id) : await touch(id);
     if (!record) return "none";
@@ -1595,7 +1845,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   // ERC-1155: bring one account's pass up to date. A fresh read first, so
   // content is never pushed to an account that no longer holds. Throws when
   // the read could not be taken. `owed`: as for refreshToken.
-  async function refreshAccount(id: string, account: Address, owed?: OwedUpdate): Promise<"none" | "updated" | "lost"> {
+  async function refreshAccount(id: string, account: Address, owed?: OwedTry): Promise<"none" | "updated" | "lost"> {
     const issued = (stored: PassRecord) => stored.lastIssuedTo !== null;
     const mine = owed ? await stores.passes.get(keyOf(id, account)) : await touch(keyOf(id, account), issued);
     if (!mine || !issued(mine)) return "none";
@@ -1982,11 +2232,8 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       return true;
     },
     onPassUpdate: internals.onPassUpdate,
-    async updatesSent() {
-      const owed = [...owing.values()];
-      for (const { timer } of owed) timer.ref?.();
-      await Promise.all(owed.map(({ made }) => made));
-    },
+    sendOwed,
+    updatesSettled,
     checkHoldings,
     async capabilityLinksFor(tokenId, account) {
       if (is1155 && !account) throw new IssuerError("invalid_request", "capabilityLinksFor needs the account under the ERC-1155 binding");

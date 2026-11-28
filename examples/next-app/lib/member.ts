@@ -80,7 +80,7 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
   const id = member.id.toString();
   const balanceOf = (account: Address) => publicClient.readContract({ address: member.contract, abi: memberAbi, functionName: "balanceOf", args: [account, member.id] });
 
-  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, superseded, supersededReason, dark, updatedAt }) => {
+  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, superseded, supersededReason, dark }) => {
     const held = dark ? 0n : await balanceOf(owner).catch(() => null);
     const off = Boolean(dark || superseded);
     const content: PassContent = {
@@ -118,7 +118,6 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
         { key: "contract", label: "Issuing contract (ERC-1155)", value: member.contract },
         { key: "chain", label: "Chain", value: String(config.chainId) },
         { key: "owner", label: "Issued to", value: owner },
-        { key: "updated", label: "Content updated", value: new Date(updatedAt * 1000).toISOString() },
         {
           key: "about",
           label: "About this pass",

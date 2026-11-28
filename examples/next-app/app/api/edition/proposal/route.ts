@@ -2,7 +2,7 @@ import { after } from "next/server";
 
 import { editionAbi, getEditionRuntime, PROPOSAL_SECONDS } from "@/lib/edition";
 import { allowSpend } from "@/lib/limits";
-import { json } from "@/lib/server";
+import { json, owedAfter } from "@/lib/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -104,7 +104,7 @@ export async function POST(request: Request): Promise<Response> {
         .announce(blockNumber)
         .then(() => undefined, (e: Error) => console.warn(`[edition propose] fan-out: ${e.message}`))
         // A pass pushed less than the issuer's interval ago gets this one when the interval ends.
-        .then(() => ed.issuer.updatesSent()),
+        .then(() => owedAfter(ed.issuer)),
     );
   }
   // currentProposal waits out the snapshot second, so this answers votable.

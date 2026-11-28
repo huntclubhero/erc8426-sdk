@@ -81,6 +81,12 @@ export async function main(): Promise<void> {
     // send: a holder of one ticket has no standing in the others.
     await mustRefuse("a ticket holder ending the show", () => s.chain.send(buyer, contract, tixAbi, "endShow", [1n]));
     await s.chain.send(promoter, contract, tixAbi, "endShow", [1n]);
+    // This demo keeps the issuer's rate per pass (one update per pass per 10
+    // seconds, the default). Each ticket was updated at its check-in a
+    // moment ago, in this demo's time, so the keepsake update is put off to
+    // the end of its interval: wait for it, as a script does.
+    note("each pass was updated seconds ago: the issuer makes this update when the pass's interval ends");
+    await server.issuer.updatesSettled();
     expect(preview.pushes.length - pushesBefore === 3, `one event refreshed all ${preview.pushes.length - pushesBefore} issued passes`);
     const keepsake = await installPass(s.client, t(1n), ana.account);
     expect(!keepsake.content.barcode, "the keepsake has no barcode");

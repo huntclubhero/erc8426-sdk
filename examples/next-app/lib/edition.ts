@@ -22,7 +22,7 @@ import { allowSpend } from "./limits";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
-import { getRuntime, type Runtime } from "./server";
+import { getRuntime, owedAfter, type Runtime } from "./server";
 
 /// The ERC-1155 edition: a second issuer in the same app, for the working
 /// draft of the ERC-1155 binding. It shares the chain client, the store, the
@@ -216,7 +216,7 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
   const balanceOf = (account: Address) =>
     publicClient.readContract({ address: edition.contract, abi: editionAbi, functionName: "balanceOf", args: [account, edition.id] });
 
-  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, linkSubjects, superseded, supersededReason, updatedAt }) => {
+  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, linkSubjects, superseded, supersededReason }) => {
     const [held, proposal] = await Promise.all([balanceOf(owner).catch(() => null), currentProposal().catch(() => null)]);
     const mine = proposal ? await ballot(proposal.proposalId, owner).catch(() => null) : null;
     const power = mine ? BigInt(mine.power) : 0n;
@@ -266,7 +266,6 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
         { key: "contract", label: "Issuing contract (ERC-1155)", value: edition.contract },
         { key: "chain", label: "Chain", value: String(config.chainId) },
         { key: "owner", label: "Issued to", value: owner },
-        { key: "updated", label: "Content updated", value: new Date(updatedAt * 1000).toISOString() },
         {
           key: "about",
           label: "About this pass",
@@ -564,14 +563,14 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
 }
 
 /// On serverless hosts (no watchers), catch up after the response is sent,
-/// then stay until the issuer has made the updates it put off to the end of
-/// a pass's interval (see syncAfter in lib/server.ts).
+/// then make the owed updates that are due and wait for the ones this
+/// function put off (see syncAfter in lib/server.ts).
 export function editionSyncAfter(ed: EditionRuntime): void {
   if (ed.rt.config.watchers) return;
   after(() =>
     ed
       .sync()
       .then(() => undefined, (e: Error) => console.warn(`[edition sync] ${e.message}`))
-      .then(() => ed.issuer.updatesSent()),
+      .then(() => owedAfter(ed.issuer)),
   );
 }

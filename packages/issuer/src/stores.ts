@@ -117,21 +117,29 @@ export interface PassRecord {
   updatedAt: number;
   /// Unix seconds of the last rotation, or of creation.
   rotatedAt: number;
-  /// The rate per pass (`updateRate`): epoch milliseconds of the last time
-  ///  this pass was rendered for a signal. The next signal is rendered at
-  ///  once when the interval has passed since, and at the end of the
-  ///  interval otherwise. Kept in the record so the rate is one rate for
-  ///  the pass on every instance. Removed with the serial (a new card is
-  ///  not held back by what the card before it was sent), and when the
+  /// The rate per pass (`updateRate`): Unix seconds, rounded up, of the
+  ///  last time this pass was rendered for a signal. The next signal is
+  ///  rendered at once when the interval has passed since, and at the end
+  ///  of the interval otherwise. Kept in the record so the rate is one rate
+  ///  for the pass on every instance. Removed with the serial (a new card
+  ///  is not held back by what the card before it was sent), and when the
   ///  pass goes dark or has its acquisition URLs replaced.
   renderedAt?: number;
+  /// Set while this pass is owed an update: a signal arrived inside the
+  ///  interval and was put off, or a render failed, and no render that
+  ///  began after that has completed. The value is the `renderedAt` the
+  ///  update is owed since (Unix seconds). It is what lets any instance
+  ///  make the update when the process that put it off is gone: the pass's
+  ///  next signal does, and so does `issuer.sendOwed()`, which finds these
+  ///  records through `PassStore.owed`. Removed when `renderedAt` is.
+  owedSince?: number;
   /// SHA-256 (lowercase hex) of the content last pushed to this serial as
   ///  an update, when every provider took it. Content with the same digest
   ///  is not pushed again. A digest and never the content: the content
   ///  carries the pass's capability links, and a read of the store alone
-  ///  yields none. Removed when `renderedAt` is, and when a manifest or a
-  ///  pass file hands out content with another digest: a copy then shows
-  ///  something this does not name.
+  ///  yields none. Removed when `renderedAt` is, when a push was refused or
+  ///  did not settle, and when a manifest or a pass file hands out content
+  ///  with another digest: a copy then shows something this does not name.
   pushedDigest?: string;
 }
 
@@ -141,8 +149,20 @@ export interface PassStore {
   get(key: string): Promise<PassRecord | null>;
   /// Store under `passRecordKey(record)`. A store that keys on
   ///  `record.tokenId` alone serves ERC-721 only: under ERC-1155 every holder
-  ///  of an id would overwrite the last.
+  ///  of an id would overwrite the last. The record is stored whole, the
+  ///  members this version does not know included: `get` returns what `put`
+  ///  was given. A store that keeps named columns only loses what later
+  ///  versions add (`renderedAt`, `owedSince`, `pushedDigest`); the issuer
+  ///  then renders and pushes for every signal, and says so once through
+  ///  `onWarning`.
   put(record: PassRecord): Promise<void>;
+  /// OPTIONAL. The keys (`passRecordKey`) of the records whose `owedSince`
+  ///  is set. `issuer.sendOwed()` reads them to make the updates that were
+  ///  put off by a process that is gone; without it the sweep has nothing
+  ///  to go by and such an update waits for the pass's next signal. A store
+  ///  MAY return more (the issuer reads each record and skips the rest). It
+  ///  must not return fewer.
+  owed?(): Promise<string[]>;
   /// OPTIONAL index of every token with a record, used to serve a
   ///  BatchPassUpdate range wider than `maxBatchRange`.
   tokenIds?(): Promise<string[]>;
@@ -253,6 +273,9 @@ export function memoryStores(options: MemoryStoreOptions = {}): IssuerStores {
       },
       async tokenIds() {
         return [...new Set([...passes.values()].map((r) => r.tokenId))];
+      },
+      async owed() {
+        return [...passes.entries()].filter(([, r]) => r.owedSince !== undefined).map(([key]) => key);
       },
       async accounts(tokenId) {
         return [...passes.values()].filter((r) => r.tokenId === tokenId && r.account && r.lastIssuedTo !== null).map((r) => r.account!);
@@ -367,19 +390,35 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
   const issuedKey = (t: string) => `${ns}issued:${t}`;
   const holdersKey = (t: string) => `${ns}holders:${t}`;
   const hasSets = typeof kv.setAdd === "function" && typeof kv.setRemove === "function" && typeof kv.setMembers === "function";
-  const readIssued = async (tokenId: string) => parse<string[]>(await kv.get(issuedKey(tokenId))) ?? [];
-  const setIssued = async (tokenId: string, account: string, member: boolean): Promise<void> => {
+  // One set of strings: the store's own set where it has the operations
+  // (under `setKey`), else a JSON array (under `listKey`).
+  const readList = async (listKey: string) => parse<string[]>(await kv.get(listKey)) ?? [];
+  const setMember = async (setKey: string, listKey: string, value: string, member: boolean): Promise<void> => {
     if (hasSets) {
-      if (member) await kv.setAdd!(holdersKey(tokenId), account);
-      else await kv.setRemove!(holdersKey(tokenId), account);
+      if (member) await kv.setAdd!(setKey, value);
+      else await kv.setRemove!(setKey, value);
       return;
     }
     for (let attempt = 0; attempt < 4; attempt++) {
-      const issued = await readIssued(tokenId);
-      if (issued.includes(account) === member) return;
-      await kv.set(issuedKey(tokenId), JSON.stringify(member ? [...issued, account] : issued.filter((a) => a !== account)));
+      const list = await readList(listKey);
+      if (list.includes(value) === member) return;
+      await kv.set(listKey, JSON.stringify(member ? [...list, value] : list.filter((a) => a !== value)));
     }
   };
+  const readIssued = (tokenId: string) => readList(issuedKey(tokenId));
+  const setIssued = (tokenId: string, account: string, member: boolean) => setMember(holdersKey(tokenId), issuedKey(tokenId), account, member);
+  // The passes that are owed an update (`PassRecord.owedSince`), so that a
+  // sweep finds them without reading every record. A key is added by every
+  // `put` of a record that carries the mark, and taken out only by `owed`,
+  // which reads each record it lists and drops the ones no longer marked.
+  // A `put` never removes: it cannot tell a record that was never owed from
+  // one that just stopped being, and removing on a read taken before
+  // another instance marked the pass again would lose that mark. So the
+  // list can name a pass that is no longer owed, until the next sweep, and
+  // does not miss one that is (with the store's set operations; the JSON
+  // array is read and written back, as the list of issued accounts is).
+  const owedSetKey = `${ns}owed`;
+  const owedListKey = `${ns}owed-list`;
   // A client that parses JSON on read (@upstash/redis does by default, as
   // does Vercel KV) hands back the object rather than the string we wrote.
   // Accept both, so a shim written either way works.
@@ -436,9 +475,28 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
         return migrateLegacy(key);
       },
       async put(record) {
-        await kv.set(passKey(passRecordKey(record)), JSON.stringify(record));
+        const key = passRecordKey(record);
+        await kv.set(passKey(key), JSON.stringify(record));
+        if (record.owedSince !== undefined) await setMember(owedSetKey, owedListKey, key, true);
         if (!record.account) return;
         await setIssued(record.tokenId, record.account.toLowerCase(), record.lastIssuedTo !== null);
+      },
+      async owed() {
+        const listed = hasSets ? await kv.setMembers!(owedSetKey) : await readList(owedListKey);
+        const owed: string[] = [];
+        for (const key of listed) {
+          if (parse<PassRecord>(await kv.get(passKey(key)))?.owedSince !== undefined) {
+            owed.push(key);
+            continue;
+          }
+          await setMember(owedSetKey, owedListKey, key, false);
+          // Marked again between that read and the removal: put it back.
+          if (parse<PassRecord>(await kv.get(passKey(key)))?.owedSince !== undefined) {
+            await setMember(owedSetKey, owedListKey, key, true);
+            owed.push(key);
+          }
+        }
+        return owed;
       },
       async accounts(tokenId) {
         const members = hasSets ? await kv.setMembers!(holdersKey(tokenId)) : await readIssued(tokenId);

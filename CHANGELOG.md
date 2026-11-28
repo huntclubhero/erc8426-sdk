@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased (issuer, apple, google, core, contracts): a rate per pass
+
+ERC-8426 asks a Pass Issuer to keep the renders and pushes for each pass within a rate it documents, to coalesce signals that arrive faster, never to hold back the update that supersedes, retires or takes dark a pass, and not to push to a pass whose content is unchanged. 0.5.3 did none of it: ten `PassUpdate` signals for one pass at one instant were ten renders and ten pushes for each provider. The issuer now keeps a rate, **on by default**. It was reproduced first (`packages/issuer/test/update-rate.test.ts`), then reviewed cold; every point of that review was reproduced by a test before it was fixed. No version is set here: the rate changes what an issuer does with no code change, so it belongs in a release that a `^0.5` range does not pick up by itself, and `@erc8426/contracts` carries new bytecode for one example.
+
+**Upgrade every `@erc8426` package together.** `@erc8426/core` gains `pushInputs`, and the Apple and Google providers now reject a push that did not land, which the issuer relies on.
+
+**What changes with no code change**
+
+- A pass is rendered for a signal at most once per 10 seconds. The first signal is rendered at once, as before. One that arrives inside the ten seconds is answered by one render when they end, which reads the state as it is then. So the second of two actions a holder takes within ten seconds reaches the pass up to ten seconds later, and a test that sends two signals for one pass and expects two pushes at once sees one.
+- Content the pass was already pushed is not pushed again. What is compared is what `render` returned and what each provider's `pushInputs` adds. A render that prints `updatedAt` or a countdown is never unchanged and is pushed on every signal the rate lets through. Art that changes behind an unchanged URL is taken for unchanged: give each version a URL of its own, or set `updateRate: { pushUnchanged: true }`.
+- An update that is put off is marked in the pass record and waits on a timer in the process that took the signal. **A long-running process needs nothing more.** The timer does not keep a Node process alive: a script that sends two signals and exits makes the second update only if it awaits `issuer.updatesSettled()`.
+- The pass record has three new members (`renderedAt`, `owedSince`, `pushedDigest`) and `kvStores` keeps one more set (`...:owed`). A `PassStore` of your own must store the record whole; one that keeps named columns only gets no rate, every update as before, and one warning.
+- `appleFormatProvider(...).notifyUpdate` rejects when APNs could not be reached or a device's notification can still be delivered later (it resolved, and told `onPush`). `googleFormatProvider(...).notifyUpdate` rejects when its message did not land and a later try can send it (it resolved, and told `onError`). Through the issuer both now also reach the issuer's `onError`. Code of your own that awaits `notifyUpdate` needs a `catch`.
+- A live render that was on its way when its pass was superseded or went dark is no longer pushed after it, with the rate on or off.
+- `EventTicketPass.endShow` can be called by `ISSUER_ROLE` only (see below).
+
+**What a host with no long-running process must add**
+
+On Vercel, Workers or any host that stops a function with its response, the timer does not run. The owed update is not lost (it is in the pass record), but until one of these is in place it waits for that pass's next signal:
+
+- A cron that calls `await issuer.sendOwed()`, once a minute. It makes every owed update whose interval has ended, whichever function put it off. With it alone an update is one cron period late at most.
+- To have the update out when its interval ends: `after(() => issuer.updatesSettled())` (Next.js 15) or `ctx.waitUntil(issuer.updatesSettled())` (Workers) in each route that reaches the issuer. It keeps the function ten seconds at most, plus a render and a push.
+
+On a long-running host, call `await issuer.sendOwed()` once at start: a restart inside a pass's ten seconds leaves its update owed.
+
+**To keep what 0.5.3 did:** `updateRate: false`.
+
+- `@erc8426/issuer`: `updateRate: { intervalSeconds, pushUnchanged } | false`. The interval is whole seconds, 10 by default and a day at most (a longer one is refused). The rate is kept for each pass, in its record: per token under ERC-721, per id and account under ERC-1155, one rate on every instance, with nothing counted, and a new serial starts without it. A rotation, a burn, a pass going dark or coming back do not go through it, and a signal's fresh read is taken whatever the rate says, so a loss that only a `PassUpdate` reports is acted on at once.
+- `@erc8426/issuer`: `PassRecord.owedSince` marks a pass that is owed an update, from before the signal's caller is answered until a render that began after the signal has completed. `issuer.sendOwed()` makes the owed updates that are due, on any instance; it needs the new optional `PassStore.owed()`, which `kvStores` and `memoryStores` implement, and throws `IssuerConfigError` without it. `issuer.updatesSettled()` waits for the timers of this process. A render that throws or does not settle leaves the pass owed. An owed update whose read or render fails is tried again by its timer an interval later, three times in all, then by the sweep and the pass's next signal.
+- `@erc8426/issuer`: the digest of the last push names only what every provider took. A push that was refused or did not settle, or content with no digest, takes it away. It is a SHA-256 over the content as JSON with image bytes hashed in place (never written out as text: 1.1 MB of images costs about 1.5 ms, where it cost hundreds), the account, and each provider's `pushInputs`. It is forgotten when a manifest or a pass file hands out other content.
+- `@erc8426/issuer`: a render or a push that has not settled after 30 seconds is given up and reported, so one call that never answers no longer holds its pass and the batch behind it. Updates that fall due together are made one at a time.
+- `@erc8426/issuer`: a signal writes the record only when `updatedAt` moves (once a second) or the pass is first put off, and only in the pass's turn. The fresh read is still taken for every signal.
+- `@erc8426/core`: `PassPushProvider`, which both provider kinds extend: `notifyUpdate` rejects when a push did not land, and the optional `pushInputs(ctx)` says what a push depends on beside the content.
+- `@erc8426/apple`: `notifyUpdate` rejects as above (`passFile`, `acquisitionUrl` and `rotate` never fail on a push); `pushInputs` returns the identifiers, the web service URL, `sharingProhibited` and the fallback `images`.
+- `@erc8426/google`: `notifyUpdate` rejects as above (a message Google refused for good is reported and not thrown); `pushInputs` returns the class, language and view options and the message `messageFor` would set now, so a reminder that depends on nothing but the time is set by the pass's next signal.
+- `@erc8426/contracts`, `EventTicketPass`: `endShow` is `onlyRole(ISSUER_ROLE)`. It let any account cause a `BatchPassUpdate` over every ticket of a show for the fee of a transaction, which the standard now asks a Contract not to do: a ticket holder has standing in one ticket, and the range names them all. A keeper that called it needs the role. The ABI is unchanged; the artifact's bytecode is new.
+- Example app: the passes no longer print `updatedAt` or a countdown; after a response on a serverless host the app sweeps (`sendOwed`) and waits for its own timers (`updatesSettled`), and `/api/sync` sweeps for a cron. Use-case demos: seven set `updateRate: false` (they play days of chain time in seconds); the event-ticket demo keeps the default and waits.
+
 ## 0.5.3 (issuer): a third review, of 0.5.2
 
 A reader of 0.5.2 on the ERC-8426 thread found no read from a lagging node that takes a pass 0.5.2 dated, and three things beside that. Each was first reproduced by a failing test on 0.5.2, then fixed (`packages/issuer/test/review-post31.test.ts`). The fix was then reviewed cold, twice, before it was pushed. That review found eight more points over three passes, seven of them in how the fix itself carried over passes stored by earlier versions. Each was reproduced by a test (same file); seven are fixed and one is accepted and listed below as a cost. Only `@erc8426/issuer` changes (and the example app); the other packages stay at 0.5.0 and contracts at 0.4.1.

@@ -1,7 +1,7 @@
 import { after } from "next/server";
 
 import { getRentalRuntime } from "@/lib/rental";
-import { json } from "@/lib/server";
+import { json, owedAfter } from "@/lib/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,9 +17,9 @@ async function handle(request: Request): Promise<Response> {
   }
   if (!rental) return json({ error: "not_found", message: "No rental is configured" }, { status: 404 });
   const r = rental;
-  // On serverless hosts, stay until the issuer has made the updates it put
-  // off to the end of a pass's interval (see syncAfter in lib/server.ts).
-  if (!r.rt.config.watchers) after(() => r.issuer.updatesSent());
+  // On serverless hosts, make the owed updates that are due and wait for
+  // the ones this function put off (see syncAfter in lib/server.ts).
+  if (!r.rt.config.watchers) after(() => owedAfter(r.issuer));
   return r.issuer.handler(request);
 }
 

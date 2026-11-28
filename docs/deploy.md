@@ -7,7 +7,7 @@ The issuer and the Apple web service are Fetch API handlers (`Request` in, `Resp
 | State | Package | Requirement |
 | - | - | - |
 | Nonces | issuer | Shared across instances with an **atomic read and delete** (`getDel`). Otherwise a nonce spent on one instance stays live on another. |
-| Pass records and link bindings | issuer | Shared, durable. `kvStores(kv, { chainId, contract })` covers nonces, records and links, keyed per collection. |
+| Pass records and link bindings | issuer | Shared, durable. `kvStores(kv, { chainId, contract })` covers nonces, records and links, keyed per collection. The record also carries the rate per pass and the mark of an update that was put off, so store it whole. |
 | Apple pass records and device registrations | apple | Durable `ApplePassStore`. Records hold `PassContent`; serialize `Date` and `Uint8Array` values. |
 | Google object records | google | Durable `GoogleObjectStore` (get, put, delete), so object ids survive restarts. |
 
@@ -24,7 +24,7 @@ So the cost to plan for is one signature per registered device per real change, 
 - Push a collection-wide change in batches, at a rate the host signs comfortably. Measure one `buildPkpass` on the production host first; the time depends on the key, the images and the CPU.
 - Give images as bytes, or serve their URLs from somewhere fast and close: a slow image origin is paid on every build.
 - A superseded pass is rebuilt on every fetch unless the device sends the superseded pass's own tag in `If-None-Match` (a retired token is never answered 304 on `If-Modified-Since` alone). Plan for one build per old device per push, and pushes to superseded registrations stop after `SUPERSEDED_PUSH_WINDOW_MS`.
-- Do not push when nothing changed. The provider's `notifyUpdate` always pushes, so call it for real changes only. `@erc8426/issuer` does that for you: it calls `notifyUpdate` at most once per pass per interval, and not at all for content it has already pushed to the pass (Rate per pass in its [README](../packages/issuer/README.md)). ERC-8426 asks an issuer not to push unchanged content, because a platform can throttle updates for an issuer that does.
+- Do not push when nothing changed. The provider's `notifyUpdate` always pushes, so call it for real changes only. `@erc8426/issuer` does that for you: it calls `notifyUpdate` at most once per pass per interval, and not at all for content it has already pushed to the pass (Rate per pass in its [README](../packages/issuer/README.md)). ERC-8426 asks an issuer not to push unchanged content, because a platform can throttle updates for an issuer that does. `notifyUpdate` rejects when APNs could not be reached or a device's notification can still be delivered later, so the issuer does not count a push that did not land.
 
 ## Next.js on Vercel
 
@@ -34,7 +34,7 @@ import { after } from "next/server";
 import { issuer } from "@/lib/issuer";
 export const runtime = "nodejs"; // Apple signing and APNs need Node APIs
 function handle(request: Request) {
-  after(() => issuer.updatesSent()); // see "Owed updates" below
+  after(() => issuer.updatesSettled()); // see "Owed updates" below
   return issuer.handler(request);
 }
 export { handle as GET, handle as POST, handle as HEAD, handle as OPTIONS };
@@ -51,7 +51,9 @@ export const DELETE = apple.webService;
 
 - **Stores:** Upstash Redis (or Vercel KV, which is Upstash) through `kvStores`; the issuer README has the ten-line adapter. Use Postgres or Redis for the Apple and Google stores.
 - **Events:** serverless functions cannot hold a `watchTransfers` subscription. Use an indexer webhook (below), or a Vercel Cron job that reads `Transfer`, `PassUpdate` and `BatchPassUpdate` logs since the last processed block and calls the same hooks.
-- **Owed updates:** the issuer answers a signal that arrives inside a pass's interval with one update when the interval ends (its rate per pass, 10 seconds by default), on a timer, and a function that is stopped with its response never runs it. In every route that reaches the issuer (the catch-all above, a webhook, a cron job), keep the function until those updates are made: `after(() => issuer.updatesSent())` from `next/server`, which runs once the response is sent. It waits one interval at most, and not at all when nothing is owed.
+- **Owed updates:** the issuer updates a pass at most once per interval (its rate per pass, 10 seconds by default) and puts a faster signal off to the end of the interval. The pass record is marked as owed that update, so it is never lost, but the timer that would make it does not outlive a function that is stopped with its response. Two lines cover it:
+  - A Vercel Cron job (once a minute) that calls `await issuer.sendOwed()`: it makes every owed update whose interval has ended, whichever function put it off. This one is the floor: with it alone an update is at most one cron period late.
+  - `after(() => issuer.updatesSettled())` in every route that reaches the issuer (the catch-all above, a webhook, the cron itself), so that the update goes out when its interval ends and not at the next cron run. `after` is from `next/server` and needs Next.js 15; it runs once the response is sent. The wait is one interval at most (plus a render and a push), so the function's time limit has to allow about that, and it is billed time on a plan that bills by duration. Leave it out and the cron still makes every update.
 - **Secrets:** Vercel environment variables, marked sensitive. Base64 PEM files to keep their newlines intact. `linkSecret` (the example reads `ISSUER_LINK_SECRET`) is one of them: 32+ bytes, the same on every instance, required in production; the links are derived from it, so a store dump yields none.
 - **APNs:** the client reuses its HTTP/2 session within a warm instance; a cold start reconnects once. That is fine at pass-update volumes. Each push is sent once by default, and a serverless function has no queue of its own: a lost supersede push leaves the old pass stale until the device next fetches. Record failed outcomes from `onPush` and push the serial again from a cron job or a queue (see "A lost push" in the [Apple notes](platforms/apple.md)).
 - **Preview deployments:** Apple only calls `https` web services on public hosts, so test device updates on a deployed preview, not localhost.
@@ -75,26 +77,35 @@ app.listen(3000);
 
 watchTransfers({ client: publicClient, issuer });
 watchPassUpdates({ client: publicClient, issuer });
+await issuer.sendOwed(); // updates the process before this one put off and did not make
 ```
 
 With the APNs client's `retry` off, which is the default, a lost supersede push leaves an installed pass stale until the device next fetches; a queue-backed caller should push a supersede again when `onPush` reports a `retryable` outcome.
 
-A long-running process is the best home for this SDK: watchers hold their subscriptions, APNs keeps one session open, and in-memory caches (Google access tokens, parsed keys) stay warm. Run more than one instance only with shared stores. `http.createServer(toNodeHandler(issuer))` works without Express.
+A long-running process is the best home for this SDK: watchers hold their subscriptions, APNs keeps one session open, in-memory caches (Google access tokens, parsed keys) stay warm, and the timers of the rate per pass make the updates it puts off. Call `await issuer.sendOwed()` once at start, for what the process before this one left owed. Run more than one instance only with shared stores. `http.createServer(toNodeHandler(issuer))` works without Express.
 
 ## Cloudflare Workers and Hono
 
 ```ts
 import { Hono } from "hono";
 const app = new Hono();
-app.all("/wallet-pass/*", (c) => issuer.handler(c.req.raw));
-export default app;
+app.all("/wallet-pass/*", async (c) => {
+  const response = await issuer.handler(c.req.raw);
+  c.executionCtx.waitUntil(issuer.updatesSettled()); // see "Owed updates" below
+  return response;
+});
+export default {
+  fetch: app.fetch,
+  // A Cron Trigger: the updates a stopped Worker left owed.
+  scheduled: (_event: unknown, _env: unknown, ctx: { waitUntil(p: Promise<unknown>): void }) => ctx.waitUntil(issuer.sendOwed()),
+};
 ```
 
 - **Nonces must not live in Workers KV.** KV is eventually consistent and has no atomic read and delete. Put nonces in a Durable Object or Upstash, and records and links wherever you like: `stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`.
 - **Apple needs Node.** `@erc8426/apple` uses `node:http2` for APNs, and pass signing uses `node-forge` over Node buffers. Workers do not provide `node:http2`. Run the Apple provider and web service on a Node host, or run the whole issuer there if you serve Apple passes.
 - **Google on Workers** uses `jose` (Web Crypto) and `node:crypto` helpers; it should run under the `nodejs_compat` flag but has not been verified there.
 - **Events:** a Cron Trigger that reads logs since the last block, or an indexer webhook into a Worker route.
-- **Owed updates:** as on Vercel, a Worker is stopped with its response. Once the issuer has answered, `ctx.waitUntil(issuer.updatesSent())` (in Hono, `c.executionCtx.waitUntil`), so the update a signal was put off to is still made.
+- **Owed updates:** as on Vercel, a Worker is stopped with its response, and an update the issuer put off is marked as owed in the pass record. A Cron Trigger that calls `issuer.sendOwed()` makes every one whose interval has ended. `waitUntil(issuer.updatesSettled())`, called once the issuer has answered, keeps the Worker for the ones it put off itself, within the time the platform gives `waitUntil`.
 
 ## Indexer webhooks
 
@@ -118,6 +129,7 @@ export async function POST(req: Request) {
       /* not one of ours */
     }
   }
+  after(() => issuer.updatesSettled()); // next/server; on Workers, ctx.waitUntil(issuer.updatesSettled())
   return new Response(null, { status: 200 });
 }
 ```
@@ -125,4 +137,4 @@ export async function POST(req: Request) {
 - `onTransfer` is idempotent and does nothing for a token it never issued, so redelivery is safe. Give it the log's block: a log delivered late, from before the block the current pass is dated with, then changes nothing (without the block it would retire the pass of a seller who bought back and claimed again).
 - A missed or late webhook degrades hygiene, never authorization: the fresh ownership read refuses the previous owner's links until rotation catches up. Still, backfill after an outage (for example with `@erc8426/client`'s `getPassUpdates` and a `Transfer` log query from the last processed block).
 - Answer quickly and let the provider retry on failure; pushes that fail are reported through the issuer's `onError`, not thrown.
-- Several `PassUpdate` logs for one pass in one delivery cost one render then and one when the pass's interval ends, not one each (the issuer's rate per pass). On a serverless host that later update needs the function to stay: hand `issuer.updatesSent()` to `after` or `waitUntil` once the hooks have run, and still answer the provider at once.
+- Several `PassUpdate` logs for one pass in one delivery cost one render then and one when the pass's interval ends, not one each (the issuer's rate per pass). The later one is marked as owed in the pass record before `onPassUpdate` returns, so answering the provider at once loses nothing: this function's timer makes it if the function is still there (`after` or `waitUntil` with `issuer.updatesSettled()` keeps it), and a cron that calls `issuer.sendOwed()` makes it otherwise.

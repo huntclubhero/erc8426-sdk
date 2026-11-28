@@ -8,6 +8,7 @@ export {
   type IssuedChallenge,
   type IssuerErrorContext,
   type IssuerProvider,
+  type OwedSummary,
   type PassUpdateSummary,
   type RenderContext,
 } from "./issuer.js";
@@ -16,6 +17,7 @@ export {
   DEFAULT_RATE_LIMITS,
   DEFAULT_REPEAT_WINDOW_SECONDS,
   DEFAULT_UPDATE_INTERVAL_SECONDS,
+  MAX_UPDATE_INTERVAL_SECONDS,
   IssuerConfigError,
   MAINNET_CHAIN_IDS,
   isKnownMainnet,

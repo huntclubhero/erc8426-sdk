@@ -1,7 +1,8 @@
 import { getAddress, isAddress } from "viem";
+import { after } from "next/server";
 
 import { editionAbi, getEditionRuntime } from "@/lib/edition";
-import { json } from "@/lib/server";
+import { json, owedAfter } from "@/lib/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -62,6 +63,9 @@ export async function POST(): Promise<Response> {
   if (!ed) return json({ error: "not_found", message: "No edition is configured" }, { status: 404 });
   try {
     const result = await ed.sync();
+    // What the sync's signals put off, and what an earlier function left
+    // owed, is made after the response (see syncAfter in lib/server.ts).
+    after(() => owedAfter(ed.issuer));
     return json(result ?? { skipped: "synced within the last minute" });
   } catch (e) {
     console.warn(`[edition] sync: ${(e as Error).message.split("\n")[0]}`);

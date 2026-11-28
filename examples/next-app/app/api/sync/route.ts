@@ -16,9 +16,14 @@ async function handle(): Promise<Response> {
   const rt = await getRuntime().catch((e: Error) => e);
   if (rt instanceof Error) return json({ error: "internal_error", message: rt.message }, { status: 500 });
   const result = await rt.sync();
-  // A pass the issuer rendered less than its interval ago gets its update
-  // when the interval ends: stay until then.
-  after(() => rt.issuer.updatesSent());
+  // The sweep a cron wants: the owed updates that are due are made now,
+  // whichever instance put them off. What this call put off is waited for
+  // after the response.
+  const owed = await rt.issuer.sendOwed().catch((e: Error) => {
+    console.warn(`[owed updates] ${e.message}`);
+    return undefined;
+  });
+  after(() => rt.issuer.updatesSettled());
   // The member pass has no logs to apply: its catch-up is the read over the
   // accounts it issued to, under its own once a minute lease.
   const member = await getMemberRuntime()
@@ -28,7 +33,11 @@ async function handle(): Promise<Response> {
       console.warn(`[member sync] ${e.message}`);
       return undefined;
     });
-  return json({ ...(result ?? { skipped: "synced within the last minute" }), ...(member === undefined ? {} : { member: member ?? "checked within the last minute" }) });
+  return json({
+    ...(result ?? { skipped: "synced within the last minute" }),
+    ...(owed === undefined ? {} : { owed }),
+    ...(member === undefined ? {} : { member: member ?? "checked within the last minute" }),
+  });
 }
 
 export { handle as GET, handle as POST };
