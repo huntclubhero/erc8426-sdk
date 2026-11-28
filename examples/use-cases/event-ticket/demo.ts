@@ -77,7 +77,10 @@ export async function main(): Promise<void> {
     step("The show ends: one BatchPassUpdate turns every ticket into a keepsake");
     await s.chain.warp(4 * HOUR);
     const pushesBefore = preview.pushes.length;
-    await s.chain.send(buyer, contract, tixAbi, "endShow", [1n]); // permissionless
+    // The signal names every ticket of the show, so it is the issuer's to
+    // send: a holder of one ticket has no standing in the others.
+    await mustRefuse("a ticket holder ending the show", () => s.chain.send(buyer, contract, tixAbi, "endShow", [1n]));
+    await s.chain.send(promoter, contract, tixAbi, "endShow", [1n]);
     expect(preview.pushes.length - pushesBefore === 3, `one event refreshed all ${preview.pushes.length - pushesBefore} issued passes`);
     const keepsake = await installPass(s.client, t(1n), ana.account);
     expect(!keepsake.content.barcode, "the keepsake has no barcode");

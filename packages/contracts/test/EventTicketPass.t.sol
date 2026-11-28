@@ -156,27 +156,68 @@ contract EventTicketPassTest is Test {
         _mint(fan2);
         _mint(fan);
         vm.expectRevert(abi.encodeWithSelector(EventTicketPass.TicketShowNotOver.selector, showId));
+        vm.prank(admin);
         tix.endShow(showId);
 
         vm.warp(endsAt);
         vm.expectEmit(false, false, false, true, address(tix));
         emit BatchPassUpdate(1, 3);
-        vm.prank(stranger); // permissionless
+        vm.prank(admin);
         tix.endShow(showId);
 
         vm.expectRevert(abi.encodeWithSelector(EventTicketPass.TicketShowAlreadyEnded.selector, showId));
+        vm.prank(admin);
         tix.endShow(showId);
+    }
+
+    /// ERC-8426: an account without standing in a token cannot cause a
+    ///  signal that names it for the fee of a transaction. The range names
+    ///  every ticket of the show, so a stranger, the door and a holder of one
+    ///  ticket are all refused, and nothing is emitted.
+    function test_OnlyIssuerEndsShow() public {
+        _mint(fan);
+        _mint(fan2);
+        vm.warp(endsAt);
+        bytes32 role = tix.ISSUER_ROLE();
+        address[3] memory callers = [stranger, door, fan];
+        vm.recordLogs();
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.expectRevert(
+                abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role)
+            );
+            vm.prank(callers[i]);
+            tix.endShow(showId);
+        }
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertFalse(tix.show(showId).ended);
+    }
+
+    /// The administrator's grant is what gives another account the call.
+    function test_GrantedIssuerEndsShow() public {
+        _mint(fan);
+        address promoter = makeAddr("promoter");
+        bytes32 role = tix.ISSUER_ROLE();
+        vm.prank(admin);
+        tix.grantRole(role, promoter);
+        vm.warp(endsAt);
+        vm.expectEmit(false, false, false, true, address(tix));
+        emit BatchPassUpdate(1, 1);
+        vm.prank(promoter);
+        tix.endShow(showId);
+        assertTrue(tix.show(showId).ended);
     }
 
     function test_EndShowWithNoTicketsEmitsNoBatch() public {
         vm.warp(endsAt);
         vm.recordLogs();
+        vm.prank(admin);
         tix.endShow(showId);
         assertEq(vm.getRecordedLogs().length, 1); // ShowEnded only
     }
 
     function test_EndUnknownShow() public {
         vm.expectRevert(abi.encodeWithSelector(EventTicketPass.TicketInvalidShow.selector, 9));
+        vm.prank(admin);
         tix.endShow(9);
     }
 

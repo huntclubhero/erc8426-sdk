@@ -24,15 +24,22 @@ import {ERC721WalletPass} from "../ERC721WalletPass.sol";
 ///    should still take the fresh `ownerOf` read and compare it against the
 ///    holder it expects, for example the account that presented a signed
 ///    challenge at the door.
-///  - `endShow` is permissionless after the show's end time: it changes no
+///  - `endShow` is for ISSUER_ROLE, after the show's end time. It changes no
 ///    ticket state (the keepsake phase is already implied by time) and only
-///    emits the freshness signal, once.
+///    emits the freshness signal, once. It is not open to everyone, because
+///    the signal is not free for whoever issues the passes: a
+///    `BatchPassUpdate` costs them a render for every ticket it names. So
+///    ERC-8426 asks that an account without standing in a token cannot
+///    cause a signal that names it for the fee of a transaction. A ticket
+///    holder has standing in one ticket and the range names them all, which
+///    leaves the contract's administrator and the accounts it grants
+///    ISSUER_ROLE.
 ///  - Transfer, approve and burn stay with the ticket owner (standard
 ///    ERC-721). Nothing here is reachable through a capability link.
 ///
 ///  The keepsake transition is time based. `phase` reports it as soon as
-///  the show ends, even before anyone calls `endShow`; the event only tells
-///  distributors to re-render.
+///  the show ends, even before the issuer calls `endShow`; the event only
+///  tells distributors to re-render.
 contract EventTicketPass is ERC721WalletPass, ERC2981, AccessControl {
     bytes32 public constant ISSUER_ROLE = keccak256("ISSUER_ROLE");
     bytes32 public constant DOOR_ROLE = keccak256("DOOR_ROLE");
@@ -150,11 +157,13 @@ contract EventTicketPass is ERC721WalletPass, ERC2981, AccessControl {
         _passUpdate(tokenId);
     }
 
-    // Anyone
+    // Issuer, once the show is over
 
     /// @notice After a show ends, signal once that every ticket for it is
     ///  now a keepsake, with one `BatchPassUpdate` over the minted range.
-    function endShow(uint256 showId) external {
+    ///  Issuer only: the signal names every ticket of the show, and no
+    ///  ticket holder has standing in all of them.
+    function endShow(uint256 showId) external onlyRole(ISSUER_ROLE) {
         Show storage s = _requireShow(showId);
         if (block.timestamp < s.endsAt) revert TicketShowNotOver(showId);
         if (s.ended) revert TicketShowAlreadyEnded(showId);
