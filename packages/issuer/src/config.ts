@@ -261,11 +261,29 @@ export interface UpdateRateConfig {
   ///  is a switch of its own because the two rules fail differently: the
   ///  rate can only make an update late, and this one can leave it out.
   pushUnchanged?: boolean;
+  /// How long content that is the same as the last push stays unpushed, in
+  ///  whole seconds, from 1 to 86400 (a day). Default 3600. Once the last
+  ///  push is older than this, the pass's next update is pushed whatever
+  ///  it renders. It is the bound on everything the comparison can get
+  ///  wrong (a push that landed out of order, art that changed behind a
+  ///  fixed URL, a message a platform has stopped showing): none of it
+  ///  outlasts this, given a signal. It costs a pass whose signals change
+  ///  nothing one push each time it passes.
+  pushUnchangedAfterSeconds?: number;
+  /// The longest one read, one render or one push of an update may take, in
+  ///  whole seconds, from 1 to 600. Default 30. One that has not settled by
+  ///  then is given up and reported, and the update is tried again later,
+  ///  so a call that never answers holds neither its pass nor the passes
+  ///  behind it. Raise it where a render is slower than that (art made on
+  ///  demand): a render that is always given up never updates its pass.
+  timeoutSeconds?: number;
 }
 
 export interface ResolvedUpdateRateConfig {
   intervalSeconds: number;
   pushUnchanged: boolean;
+  pushUnchangedAfterSeconds: number;
+  timeoutSeconds: number;
 }
 
 export interface CorsConfig {
@@ -391,10 +409,12 @@ export interface IssuerConfig {
   ///  rate is kept for each pass (per token under ERC-721, per id and
   ///  account under ERC-1155), in the pass record, and is never a count: no
   ///  number of signals uses anything up. An update that was put off is
-  ///  marked in the record, so any instance can make it (`sendOwed`). The
-  ///  update that supersedes, retires or takes dark a pass is outside the
-  ///  rate and is sent at once. `false` switches all of it off: every
-  ///  signal renders and pushes, changed or not, as 0.5.3 and earlier did.
+  ///  marked in the store beside the record (`PassStore.owe`), so any
+  ///  instance can make it (`sendOwed`); on a pass store without that
+  ///  ledger no rate is kept. The update that supersedes, retires or takes
+  ///  dark a pass is outside the rate and is sent at once. `false` switches
+  ///  all of it off: every signal renders and pushes, changed or not, as
+  ///  0.5.3 and earlier did.
   updateRate?: UpdateRateConfig | false;
 }
 
@@ -668,16 +688,31 @@ export const DEFAULT_UPDATE_INTERVAL_SECONDS = 10;
 ///  less often than that is not being kept current, and the timer an owed
 ///  update waits on cannot hold much more (2^31 ms, under 25 days).
 export const MAX_UPDATE_INTERVAL_SECONDS = 86_400;
+/// How long unchanged content stays unpushed by default: an hour (see
+///  `UpdateRateConfig.pushUnchangedAfterSeconds`).
+export const DEFAULT_PUSH_UNCHANGED_AFTER_SECONDS = 3_600;
+/// The default limit on one read, render or push of an update (see
+///  `UpdateRateConfig.timeoutSeconds`).
+export const DEFAULT_UPDATE_TIMEOUT_SECONDS = 30;
+const MAX_UPDATE_TIMEOUT_SECONDS = 600;
 
 function resolveUpdateRate(config: UpdateRateConfig | false | undefined): ResolvedUpdateRateConfig | false {
   if (config === false) return false;
-  if (config !== undefined && (typeof config !== "object" || config === null)) throw new IssuerConfigError("updateRate must be { intervalSeconds, pushUnchanged } or false");
-  const intervalSeconds = positiveInt("updateRate.intervalSeconds", config?.intervalSeconds, DEFAULT_UPDATE_INTERVAL_SECONDS);
-  if (intervalSeconds > MAX_UPDATE_INTERVAL_SECONDS) {
-    throw new IssuerConfigError(`updateRate.intervalSeconds must be at most ${MAX_UPDATE_INTERVAL_SECONDS} (a day), got ${intervalSeconds}`);
+  if (config !== undefined && (typeof config !== "object" || config === null)) {
+    throw new IssuerConfigError("updateRate must be { intervalSeconds, pushUnchanged, pushUnchangedAfterSeconds, timeoutSeconds } or false");
   }
+  const seconds = (name: "intervalSeconds" | "pushUnchangedAfterSeconds" | "timeoutSeconds", fallback: number, most: number, mostIs: string) => {
+    const value = positiveInt(`updateRate.${name}`, config?.[name], fallback);
+    if (value > most) throw new IssuerConfigError(`updateRate.${name} must be at most ${most} (${mostIs}), got ${value}`);
+    return value;
+  };
   if (config?.pushUnchanged !== undefined && typeof config.pushUnchanged !== "boolean") throw new IssuerConfigError("updateRate.pushUnchanged must be true or false");
-  return { intervalSeconds, pushUnchanged: config?.pushUnchanged ?? false };
+  return {
+    intervalSeconds: seconds("intervalSeconds", DEFAULT_UPDATE_INTERVAL_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, "a day"),
+    pushUnchanged: config?.pushUnchanged ?? false,
+    pushUnchangedAfterSeconds: seconds("pushUnchangedAfterSeconds", DEFAULT_PUSH_UNCHANGED_AFTER_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, "a day"),
+    timeoutSeconds: seconds("timeoutSeconds", DEFAULT_UPDATE_TIMEOUT_SECONDS, MAX_UPDATE_TIMEOUT_SECONDS, "ten minutes"),
+  };
 }
 
 export const DEFAULT_REPEAT_WINDOW_SECONDS = 30;

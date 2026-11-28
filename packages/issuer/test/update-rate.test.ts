@@ -12,6 +12,7 @@ import {
   type ActionContext,
   type CreateIssuerOptions,
   type IssuerProvider,
+  type IssuerStores,
   type KeyValueStore,
   type PassRecord,
   type RenderContext,
@@ -55,6 +56,13 @@ function harness(overrides: Partial<CreateIssuerOptions> = {}): Harness & { show
 
 const stateOf = (content: PassContent) => content.primary?.[0]?.value;
 const pushed = (notified: Notified[], format = "google") => notified.filter((n) => n.format === format).map((n) => n.ctx.content);
+/// The marks the owed ledger holds for a pass (`PassStore.owe`): what it is
+///  owed, kept beside its record.
+const owedMarks = (stores: IssuerStores, key: string = TOKEN_ID) => stores.passes.owedMarks!(key);
+/// What a mark is ("s": an update is owed, "r": an update has the pass's
+///  turn) and the tries it has counted: its second and third parts.
+const kindOf = (mark: string) => mark.split(".")[1];
+const triesOf = (mark: string) => Number(mark.split(".")[2]);
 
 type Timed = { clock: { advance(ms: number): void }; issuer: { updatesSettled(): Promise<void> } };
 
@@ -97,6 +105,22 @@ async function advance(h: Timed, ms: number): Promise<void> {
   h.clock.advance(ms);
   await vi.advanceTimersByTimeAsync(ms);
   await settle();
+}
+
+/// Wait for every update these instances owe, where one of them may have
+///  to stand back while another has a pass's turn: it looks again within a
+///  second, so time is let pass, a quarter of a second at a go, until all
+///  have settled.
+async function allSettled(clock: { advance(ms: number): void }, ...issuers: Array<{ updatesSettled(): Promise<void> }>): Promise<void> {
+  let settled = false;
+  const all = Promise.all(issuers.map((issuer) => issuer.updatesSettled())).then(() => (settled = true));
+  for (let i = 0; i < 400 && !settled; i++) {
+    await settle(2);
+    if (settled) break;
+    clock.advance(250);
+    await vi.advanceTimersByTimeAsync(250);
+  }
+  await all;
 }
 
 /// Balances per id and account (the ERC-1155 binding).
@@ -294,11 +318,12 @@ describe("the rate per pass: coalescing", () => {
     // one is owed: the signal that arrived meanwhile.
     await eventually(() => pushed(h.notified).length === 2 && vi.getTimerCount() === 1);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.owedSince).toBeDefined();
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 1);
+    expect((await owedMarks(h.issuer.stores)).map(kindOf)).toEqual(["s"]);
     await pass(h, INTERVAL_MS);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b", "c"]);
     expect(shown.renders).toHaveLength(3);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
   });
 
   it("never pushes an older render after a newer one", async () => {
@@ -321,12 +346,16 @@ describe("the rate per pass: coalescing", () => {
     slow = undefined;
     shown.state = "2";
     await h.issuer.onPassUpdate(TOKEN_ID);
-    // The interval ends while the first render is still on its way.
+    // The interval ends while the first render is still on its way: the
+    // owed update stands back, and looks again every moment or so.
     await advance(h, INTERVAL_MS - 1000);
+    await advance(h, 2000);
     expect(pushed(h.notified)).toHaveLength(0);
+    expect(shown.renders).toHaveLength(2);
     finish();
     await first;
-    await h.issuer.updatesSettled();
+    expect(pushed(h.notified).map(stateOf)).toEqual(["1"]);
+    await pass(h, 1000);
     expect(pushed(h.notified).map(stateOf)).toEqual(["1", "2"]);
   });
 
@@ -352,6 +381,8 @@ describe("the rate per pass: coalescing", () => {
     await update;
     // The old card's last word is that it was superseded.
     expect(pushed(h.notified).filter((c) => c.serial === serial).map((c) => c.voided)).toEqual([true]);
+    // And the update that was overtaken leaves nothing in the ledger: not its own mark, which would hold the pass's turn.
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
   });
 
   it("holds an update for one interval at most, whatever clock stamped the record", async () => {
@@ -378,27 +409,41 @@ describe("the rate per pass: coalescing", () => {
     await advance(h, INTERVAL_MS);
     await eventually(() => h.errors.length === 1 && vi.getTimerCount() === 1);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    // Still owed, with one try counted.
+    expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
     h.chain.failing = false;
-    await pass(h, INTERVAL_MS);
+    await advance(h, INTERVAL_MS);
+    await eventually(() => pushed(h.notified).length === 2);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
   });
 
-  it("tries an owed update three times, then leaves it to the pass's next signal", async () => {
+  it("tries an owed update again after one interval, then two, then four, ten times in all, then gives it up and says so", async () => {
     const h = harness();
     await issuePassTo(h, newSigner());
     await h.issuer.onPassUpdate(TOKEN_ID);
     h.shown.state = "b";
     await h.issuer.onPassUpdate(TOKEN_ID);
     h.chain.failing = true;
-    for (let i = 0; i < 5; i++) {
-      await advance(h, INTERVAL_MS);
-      // Each try has failed, and set the next where there is one, before the next interval.
-      if (i < 3) await eventually(() => h.errors.length === i + 1 && vi.getTimerCount() === (i < 2 ? 1 : 0));
+    const failedReads = () => h.errors.filter((e) => !/given up/.test(String(e))).length;
+    // The first try when the interval ends, and each one after it when the
+    // back off of the one before has ended: seconds since the try before.
+    for (const [i, wait] of [10, 10, 20, 40, 80, 160, 320, 640, 1280, 2560].entries()) {
+      await advance(h, wait * 1000 - 1);
+      expect(failedReads(), `before try ${i + 1}`).toBe(i);
+      await advance(h, 1);
+      await eventually(() => failedReads() === i + 1);
+      await settle();
+      // Owed still, by one mark that counts the tries, until the last.
+      expect((await owedMarks(h.issuer.stores)).map(triesOf), `after try ${i + 1}`).toEqual(i < 9 ? [i + 1] : []);
     }
-    expect(h.errors).toHaveLength(3);
+    expect(h.errors).toHaveLength(11);
+    expect(String(h.errors.at(-1))).toMatch(/given up after 10 tries/);
+    expect(vi.getTimerCount()).toBe(0);
     h.chain.failing = false;
-    await pass(h, INTERVAL_MS * 3);
+    await advance(h, 3 * 3_600_000);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    // The pass's next signal starts afresh.
     await h.issuer.onPassUpdate(TOKEN_ID);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
   });
@@ -558,7 +603,7 @@ describe("the rate per pass: unchanged content", () => {
     expect(pushed(notified)).toHaveLength(1);
   });
 
-  it("sends the content again when a provider did not take the push", async () => {
+  it("sends the content again by itself when a provider did not take the push, and not a third time once every provider has", async () => {
     const notified: Notified[] = [];
     let refuse = true;
     const [google, apple] = fakeProviders(notified) as [IssuerProvider, IssuerProvider];
@@ -574,13 +619,21 @@ describe("the rate per pass: unchanged content", () => {
     await h.issuer.onPassUpdate(TOKEN_ID);
     expect(pushed(notified, "google")).toHaveLength(0);
     expect(pushed(notified, "apple")).toHaveLength(1);
+    // Nothing is remembered as pushed, and the pass is owed the update again.
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
+    expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
     refuse = false;
-    await pass(h, INTERVAL_MS);
-    await h.issuer.onPassUpdate(TOKEN_ID);
-    expect(pushed(notified, "google")).toHaveLength(1);
+    // No signal: the issuer sends it again an interval later.
+    await advance(h, INTERVAL_MS - 1);
+    expect(pushed(notified, "google")).toHaveLength(0);
+    await advance(h, 1);
+    await eventually(() => pushed(notified, "google").length === 1);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
+    expect(pushed(notified, "apple")).toHaveLength(2);
     // Taken by every provider now, so the same content is not sent a third time.
-    await pass(h, INTERVAL_MS);
+    await advance(h, INTERVAL_MS);
     await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, 6 * INTERVAL_MS);
     expect(pushed(notified, "google")).toHaveLength(1);
     expect(pushed(notified, "apple")).toHaveLength(2);
   });
@@ -831,7 +884,7 @@ describe("the rate per pass: more than one instance on one store", () => {
   const both = async (t: ReturnType<typeof twoInstances>, ms: number) => {
     t.clock.advance(ms);
     await vi.advanceTimersByTimeAsync(ms);
-    await Promise.all([t.a.issuer.updatesSettled(), t.b.issuer.updatesSettled()]);
+    await allSettled(t.clock, t.a.issuer, t.b.issuer);
   };
 
   it("holds a signal that reaches another instance inside the interval", async () => {
@@ -875,8 +928,9 @@ describe("the rate per pass: more than one instance on one store", () => {
 describe("the rate per pass: configuration", () => {
   it("is on by default, at one update per pass per ten seconds", () => {
     expect(DEFAULT_UPDATE_INTERVAL_SECONDS).toBe(10);
-    expect(harness().issuer.config.updateRate).toEqual({ intervalSeconds: 10, pushUnchanged: false });
-    expect(harness({ updateRate: {} }).issuer.config.updateRate).toEqual({ intervalSeconds: 10, pushUnchanged: false });
+    const defaults = { intervalSeconds: 10, pushUnchanged: false, pushUnchangedAfterSeconds: 3600, timeoutSeconds: 30 };
+    expect(harness().issuer.config.updateRate).toEqual(defaults);
+    expect(harness({ updateRate: {} }).issuer.config.updateRate).toEqual(defaults);
   });
 
   it("takes another interval", async () => {
@@ -965,7 +1019,8 @@ function onOneStore(overrides: Partial<CreateIssuerOptions> = {}) {
   const clock = createClock();
   const chain = new FakeChain();
   chain.clock = clock.now;
-  const stores = kvStores(memoryKv({ now: clock.now }), { chainId: 1, contract: CONTRACT });
+  const kv = memoryKv({ now: clock.now });
+  const stores = kvStores(kv, { chainId: 1, contract: CONTRACT });
   const shown: Shown = { state: "a", renders: [] };
   const notified: Notified[] = [];
   const instance = (more: Partial<CreateIssuerOptions> = {}) => ({
@@ -973,13 +1028,14 @@ function onOneStore(overrides: Partial<CreateIssuerOptions> = {}) {
     chain,
     clock,
   });
-  return { clock, chain, stores, shown, notified, instance };
+  return { clock, chain, kv, stores, shown, notified, instance };
 }
 
-/// A pass store that counts what it is asked.
+/// A pass store that counts what it is asked: reads and writes of records,
+///  and calls on the owed ledger (marks added, marks removed, lists read).
 function countingStores() {
   const inner = memoryStores();
-  const counts = { gets: 0, puts: 0 };
+  const counts = { gets: 0, puts: 0, owes: 0, settles: 0, lists: 0 };
   const passes = {
     ...inner.passes,
     async get(key: string) {
@@ -990,24 +1046,42 @@ function countingStores() {
       counts.puts++;
       return inner.passes.put(record);
     },
+    async owe(key: string, mark: string) {
+      counts.owes++;
+      return inner.passes.owe!(key, mark);
+    },
+    async settleOwed(key: string, marks: string[]) {
+      counts.settles++;
+      return inner.passes.settleOwed!(key, marks);
+    },
+    async owedMarks(key: string) {
+      counts.lists++;
+      return inner.passes.owedMarks!(key);
+    },
   };
-  return { stores: { ...inner, passes }, counts };
+  const reset = () => Object.assign(counts, { gets: 0, puts: 0, owes: 0, settles: 0, lists: 0 });
+  return { stores: { ...inner, passes }, counts, reset };
 }
 
 describe("the rate per pass: an update that was put off does not depend on the process that put it off", () => {
-  it("marks the record as owed an update before the signal's caller is answered", async () => {
+  it("marks the pass as owed an update, beside its record, before the signal's caller is answered", async () => {
     const s = onOneStore();
     const a = s.instance();
     await issuePassTo(a, newSigner());
     await a.issuer.onPassUpdate(TOKEN_ID);
-    expect((await s.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
     expect(await s.stores.passes.owed!()).toEqual([]);
     s.clock.advance(2000);
     s.shown.state = "b";
     expect((await a.issuer.onPassUpdate(TOKEN_ID)).updated).toBe(1);
     const record = (await s.stores.passes.get(TOKEN_ID))!;
-    expect(record.owedSince).toBe(record.renderedAt);
-    expect(await s.stores.passes.owed!()).toEqual([TOKEN_ID]);
+    const marks = await owedMarks(s.stores);
+    // One mark, for this card, of a signal that was put off: no try has
+    // failed, and it is due when the pass's interval ends.
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.startsWith(`${record.serial}.s.0.0.`)).toBe(true);
+    expect(await s.stores.passes.owed!()).toEqual([{ key: TOKEN_ID, marks }]);
+    // Nothing of it is in the record, where another instance's write of the whole record could take it off.
+    expect(JSON.stringify(record)).not.toContain("owed");
   });
 
   it("the sweep on another instance makes the update of a process that ended before its timer ran", async () => {
@@ -1025,7 +1099,7 @@ describe("the rate per pass: an update that was put off does not depend on the p
     const b = s.instance();
     expect(await b.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
     expect(pushed(s.notified).map(stateOf)).toEqual(["a", "b"]);
-    expect((await s.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
+    expect(await owedMarks(s.stores)).toEqual([]);
     // Nothing is owed now: the next sweep reads no chain and renders nothing.
     const reads = s.chain.reads;
     const renders = s.shown.renders.length;
@@ -1048,7 +1122,8 @@ describe("the rate per pass: an update that was put off does not depend on the p
     s.shown.state = "c";
     await b.issuer.onPassUpdate(TOKEN_ID);
     expect(pushed(s.notified).map(stateOf)).toEqual(["a", "c"]);
-    expect((await s.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
+    expect(await owedMarks(s.stores)).toEqual([]);
+    expect(await s.stores.passes.owed!()).toEqual([]);
     expect(await b.issuer.sendOwed()).toEqual({ made: 0, left: 0 });
     expect(pushed(s.notified).map(stateOf)).toEqual(["a", "c"]);
   });
@@ -1073,7 +1148,7 @@ describe("the rate per pass: an update that was put off does not depend on the p
     expect(pushed(s.notified).map(stateOf)).toEqual(["a", "b"]);
   });
 
-  it("a process that ends while it is making an owed update leaves it owed", async () => {
+  it("a process that ends while it is making an owed update leaves it owed: another instance makes it once that update's time is up", async () => {
     let hangs = false;
     const s = onOneStore();
     const hanging: CreateIssuerOptions["render"] = (ctx) => (hangs ? new Promise<PassContent>(() => {}) : rendering(s.shown)(ctx));
@@ -1087,12 +1162,18 @@ describe("the rate per pass: an update that was put off does not depend on the p
     hangs = true;
     await advance(a, INTERVAL_MS - 2000);
     await eventually(async () => (await s.stores.passes.get(TOKEN_ID))!.renderedAt === Math.ceil(s.clock.now() / 1000));
-    const begun = (await s.stores.passes.get(TOKEN_ID))!;
-    expect(begun.renderedAt).toBe(Math.ceil(s.clock.now() / 1000));
-    expect(begun.owedSince).toBeDefined();
+    // The signal's mark is still there, and with it the mark of the update that had the pass's turn.
+    expect((await owedMarks(s.stores)).map(kindOf).sort()).toEqual(["r", "s"]);
+    // An interval on that update could still be on its way: another instance stands back.
     s.clock.advance(INTERVAL_MS);
-    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    const b = s.instance();
+    expect(await b.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+    expect(pushed(s.notified).map(stateOf)).toEqual(["a"]);
+    // Past the longest an update can take (a read, a render and a push at their limit), it is owed like any other.
+    s.clock.advance(90_000);
+    expect(await b.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
     expect(pushed(s.notified).map(stateOf)).toEqual(["a", "b"]);
+    expect(await owedMarks(s.stores)).toEqual([]);
   });
 
   it("the sweep takes the fresh read first: an owed pass whose token has moved is superseded, not rendered", async () => {
@@ -1109,7 +1190,9 @@ describe("the rate per pass: an update that was put off does not depend on the p
     expect(await s.instance().issuer.sendOwed()).toEqual({ made: 1, left: 0 });
     expect(pushed(s.notified).at(-1)).toMatchObject({ serial, voided: true, supersededReason: "transfer" });
     expect(s.shown.renders.filter((r) => !r.superseded)).toHaveLength(live);
-    expect((await s.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
+    // Nothing is owed to the card that was superseded.
+    expect(await owedMarks(s.stores)).toEqual([]);
+    expect(await s.stores.passes.owed!()).toEqual([]);
   });
 
   it("the sweep makes an owed ERC-1155 update for the account it is owed to, and for no other", async () => {
@@ -1124,49 +1207,84 @@ describe("the rate per pass: an update that was put off does not depend on the p
     h.shown.state = "b";
     // Bob's pass is rendered at once. Alice's is put off.
     await h.issuer.onPassUpdate(ID);
-    expect(await h.issuer.stores.passes.owed!()).toEqual([`${ID}:${alice.address.toLowerCase()}`]);
+    expect((await h.issuer.stores.passes.owed!()).map((owed) => owed.key)).toEqual([`${ID}:${alice.address.toLowerCase()}`]);
     h.shown.renders.length = 0;
     h.clock.advance(INTERVAL_MS);
     expect(await h.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
     expect(h.shown.renders.map((r) => r.owner)).toEqual([alice.address]);
   });
 
-  it("refuses to sweep a store that cannot list what is owed, and has nothing to sweep with the rate off", async () => {
+  it("keeps no rate on a pass store without the owed ledger: every signal is rendered and pushed, the operator is told once, and nothing is put off", async () => {
     const inner = memoryStores();
-    const { owed: _owed, ...passes } = inner.passes;
-    await expect(harness({ stores: { ...inner, passes } }).issuer.sendOwed()).rejects.toThrow(IssuerConfigError);
-    expect(await harness({ updateRate: false }).issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    for (const missing of ["owe", "owedMarks", "settleOwed", "owed"] as const) {
+      const { [missing]: _gone, ...passes } = inner.passes;
+      const warnings: string[] = [];
+      const h = harness({ stores: { ...memoryStores(), passes }, onWarning: (w) => warnings.push(w) });
+      expect(warnings.filter((w) => /no owed ledger/.test(w)), missing).toHaveLength(1);
+      if (missing !== "owe") continue;
+      await issuePassTo(h, newSigner());
+      h.shown.renders.length = 0;
+      for (const state of ["1", "2", "3"]) {
+        h.shown.state = state;
+        await h.issuer.onPassUpdate(TOKEN_ID);
+      }
+      // As before there was a rate: the newest state is on the pass at once.
+      expect(pushed(h.notified).map(stateOf)).toEqual(["1", "2", "3"]);
+      expect(vi.getTimerCount()).toBe(0);
+      const record = (await passes.get(TOKEN_ID))!;
+      expect([record.renderedAt, record.pushedDigest, record.pushedAt]).toEqual([undefined, undefined, undefined]);
+      expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    }
+    // A store that has it, and one told to keep no rate: no warning.
+    const quiet: string[] = [];
+    harness({ onWarning: (w) => quiet.push(w) });
+    const { owed: _owed, ...bare } = memoryStores().passes;
+    expect(await harness({ stores: { ...memoryStores(), passes: bare }, updateRate: false, onWarning: (w) => quiet.push(w) }).issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    expect(quiet.filter((w) => /owed ledger|confirmsPush/.test(w))).toEqual([]);
   });
 
-  it("kvStores lists what is owed, with the store's set operations and without, and drops a pass that is owed no more", async () => {
-    const record = (owedSince?: number): PassRecord => ({
-      tokenId: "7",
-      serial: "s",
-      generation: 0,
-      lastIssuedTo: null,
-      links: {},
-      downloads: {},
-      updatedAt: 1,
-      rotatedAt: 1,
-      ...(owedSince === undefined ? {} : { renderedAt: owedSince, owedSince }),
-    });
-    const withSets = memoryKv();
+  it("kvStores keeps the owed ledger in sets, beside the records: a mark is listed for its pass and for the sweep, and only the marks named are removed", async () => {
+    const kv = memoryKv();
+    const { passes } = kvStores(kv, { chainId: 1, contract: CONTRACT });
+    const other = `8:${newSigner().address.toLowerCase()}`;
+    const sorted = async () => (await passes.owed!()).map((owed) => ({ key: owed.key, marks: [...owed.marks].sort() })).sort((x, y) => x.key.localeCompare(y.key));
+    expect(await passes.owed!()).toEqual([]);
+    expect(await passes.owedMarks!("7")).toEqual([]);
+    await passes.owe!("7", "one");
+    await passes.owe!("7", "two|with a bar");
+    await passes.owe!(other, "one");
+    expect((await passes.owedMarks!("7")).sort()).toEqual(["one", "two|with a bar"]);
+    expect(await sorted()).toEqual([
+      { key: "7", marks: ["one", "two|with a bar"] },
+      { key: other, marks: ["one"] },
+    ]);
+    // Removing takes exactly the marks named, and is not troubled by one that is not there.
+    await passes.settleOwed!("7", ["one", "never there"]);
+    expect(await passes.owedMarks!("7")).toEqual(["two|with a bar"]);
+    expect(await sorted()).toEqual([
+      { key: "7", marks: ["two|with a bar"] },
+      { key: other, marks: ["one"] },
+    ]);
+    // A record written whole, by any instance, changes none of it.
+    await passes.put({ tokenId: "7", serial: "s", generation: 0, lastIssuedTo: null, links: {}, downloads: {}, updatedAt: 1, rotatedAt: 1 });
+    expect(await passes.owedMarks!("7")).toEqual(["two|with a bar"]);
+    // Two sets hold a mark: the pass's own, and the collection's.
+    const ns = kvKeyNamespace({ chainId: 1, contract: CONTRACT });
+    expect(await kv.setMembers!(`${ns}owed:7`)).toEqual(["two|with a bar"]);
+    expect((await kv.setMembers!(`${ns}owed`)).sort()).toEqual(["7|two|with a bar", `${other}|one`].sort());
+    await passes.settleOwed!("7", ["two|with a bar"]);
+    await passes.settleOwed!(other, ["one"]);
+    expect(await passes.owed!()).toEqual([]);
+    expect(await kv.setMembers!(`${ns}owed`)).toEqual([]);
+  });
+
+  it("kvStores has no owed ledger on a key-value store without the set operations: a list read and written back is what the ledger is not", () => {
     const { setAdd: _a, setRemove: _r, setMembers: _m, ...withoutSets } = memoryKv();
-    for (const kv of [withSets, withoutSets as KeyValueStore]) {
-      const { passes } = kvStores(kv, { chainId: 1, contract: CONTRACT });
-      expect(await passes.owed!()).toEqual([]);
-      await passes.put(record(100));
-      await passes.put({ ...record(100), tokenId: "8" });
-      expect((await passes.owed!()).sort()).toEqual(["7", "8"]);
-      await passes.put(record());
-      expect(await passes.owed!()).toEqual(["8"]);
-      // And the list the store keeps no longer names it.
-      const ns = kvKeyNamespace({ chainId: 1, contract: CONTRACT });
-      const kept = kv.setMembers ? await kv.setMembers(`${ns}owed`) : (JSON.parse((await kv.get(`${ns}owed-list`))!) as string[]);
-      expect(kept).toEqual(["8"]);
-      await passes.put(record(200));
-      expect((await passes.owed!()).sort()).toEqual(["7", "8"]);
-    }
+    const { passes } = kvStores(withoutSets as KeyValueStore, { chainId: 1, contract: CONTRACT });
+    expect([passes.owe, passes.owedMarks, passes.settleOwed, passes.owed]).toEqual([undefined, undefined, undefined, undefined]);
+    const warnings: string[] = [];
+    harness({ stores: kvStores(withoutSets as KeyValueStore, { chainId: 1, contract: CONTRACT }), onWarning: (w) => warnings.push(w) });
+    expect(warnings.filter((w) => /no owed ledger/.test(w))).toHaveLength(1);
   });
 
   it("a render that throws when the interval ends leaves the pass owed, and the next try makes the update", async () => {
@@ -1185,11 +1303,12 @@ describe("the rate per pass: an update that was put off does not depend on the p
     renderFails = true;
     await advance(h, INTERVAL_MS);
     await eventually(() => h.errors.length === 1 && vi.getTimerCount() === 1);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.owedSince).toBeDefined();
+    expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
     renderFails = false;
-    await pass(h, INTERVAL_MS);
+    await advance(h, INTERVAL_MS);
+    await eventually(() => pushed(h.notified).length === 2);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.owedSince).toBeUndefined();
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
   });
 
   it("a render that throws for a signal leaves the pass owed: the sweep, or this process an interval later, makes the update", async () => {
@@ -1206,11 +1325,12 @@ describe("the rate per pass: an update that was put off does not depend on the p
       renderFails = true;
       expect((await h.issuer.onPassUpdate(TOKEN_ID)).updated).toBe(1);
       expect(pushed(h.notified)).toHaveLength(0);
-      const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
-      expect(record.owedSince).toBe(record.renderedAt);
+      expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
       renderFails = false;
-      if (by === "timer") await pass(h, INTERVAL_MS);
-      else {
+      if (by === "timer") {
+        await advance(h, INTERVAL_MS);
+        await eventually(() => pushed(h.notified).length === 1);
+      } else {
         h.clock.advance(INTERVAL_MS);
         expect(await h.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
       }
@@ -1305,7 +1425,7 @@ describe("the rate per pass: an update that was put off does not depend on the p
     await h.issuer.onPassUpdate(TOKEN_ID);
     // The same render, stamped one second later (by a clock a second ahead).
     const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
-    await h.issuer.stores.passes.put({ ...record, renderedAt: record.renderedAt! + 1, owedSince: record.renderedAt! + 1 });
+    await h.issuer.stores.passes.put({ ...record, renderedAt: record.renderedAt! + 1 });
     await advance(h, INTERVAL_MS);
     await eventually(() => vi.getTimerCount() === 1);
     expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
@@ -1348,18 +1468,54 @@ describe("the rate per pass: an update that was put off does not depend on the p
 });
 
 describe("the rate per pass: what a signal costs", () => {
-  it("writes the record once for all the signals of one second, and once more to put the first of them off", async () => {
-    const { stores, counts } = countingStores();
+  it("a signal that is put off costs one read of its record and one mark beside it; its second writes the record once", async () => {
+    const { stores, counts, reset } = countingStores();
     const h = harness({ stores });
     await issuePassTo(h, newSigner());
     await h.issuer.onPassUpdate(TOKEN_ID);
     h.clock.advance(1000);
-    counts.puts = 0;
+    reset();
     h.shown.renders.length = 0;
     for (let i = 0; i < 100; i++) await h.issuer.onPassUpdate(TOKEN_ID);
     expect(h.shown.renders).toHaveLength(0);
-    // `updatedAt` moved once, and the owed mark was written once.
-    expect(counts.puts).toBe(2);
+    // `updatedAt` moved once. Nothing else is written to the record: what
+    // the pass is owed is beside it, one mark for each signal.
+    expect(counts).toEqual({ gets: 100, puts: 1, owes: 100, settles: 0, lists: 0 });
+    expect(await owedMarks(stores)).toHaveLength(100);
+    // One update answers them all, and takes every mark off in one call.
+    reset();
+    await pass(h, INTERVAL_MS);
+    expect(h.shown.renders).toHaveLength(1);
+    expect(await owedMarks(stores)).toEqual([]);
+    expect(counts.settles).toBe(1);
+  });
+
+  it("an update costs four reads and two writes of its record, and three calls on the ledger; the update of a signal that was put off, one read of the record less and one of the ledger more", async () => {
+    const { stores, counts, reset } = countingStores();
+    const h = harness({ stores });
+    await issuePassTo(h, newSigner());
+    reset();
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // Read for the signal, read when the turn is taken, read before the
+    // push, read after it. Written for the stamp and for the digest (and
+    // once a second for `updatedAt`, not here). The ledger: this update's
+    // own mark, the list, the removal.
+    expect(counts).toEqual({ gets: 4, puts: 2, owes: 1, settles: 1, lists: 1 });
+    h.clock.advance(1000);
+    h.shown.state = "b";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    reset();
+    await pass(h, INTERVAL_MS - 1000);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    // One look at the ledger before the turn is taken; and the record the
+    // turn was taken on serves the fresh read, where a signal reads it first.
+    expect(counts).toEqual({ gets: 3, puts: 2, owes: 1, settles: 1, lists: 2 });
+    // Unchanged content: no push, and so no read and no write for the digest.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    reset();
+    await pass(h, INTERVAL_MS);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    expect(counts).toEqual({ gets: 2, puts: 1, owes: 1, settles: 1, lists: 2 });
   });
 });
 
@@ -1385,11 +1541,15 @@ describe("the rate per pass: the digest names only what was delivered", () => {
     await h.issuer.onPassUpdate(TOKEN_ID);
     // Google took "b" and Apple did not: what the copies show is not known.
     expect(pushed(notified, "google").map(stateOf)).toEqual(["a", "b"]);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
-    await pass(h, INTERVAL_MS);
+    const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
+    expect([record.pushedDigest, record.pushedAt]).toEqual([undefined, undefined]);
+    // Apple is back, and the state has gone back to "a" by the time the
+    // issuer sends the update again. "a" is what the digest named before
+    // "b": it is pushed all the same, since Google shows "b".
     appleDown = false;
     h.shown.state = "a";
-    await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, INTERVAL_MS);
+    await eventually(() => pushed(notified, "apple").length === 2);
     expect(pushed(notified, "google").map(stateOf)).toEqual(["a", "b", "a"]);
     expect(pushed(notified, "apple").map(stateOf)).toEqual(["a", "a"]);
   });
@@ -1454,6 +1614,7 @@ describe("the rate per pass: the digest names only what was delivered", () => {
     let template = "v1";
     const provider: IssuerProvider = {
       format: "google",
+      confirmsPush: true,
       async acquisitionUrl(ctx: PassContext) {
         return `https://pay.google.com/gp/v/save/${ctx.content.serial}`;
       },
@@ -1559,6 +1720,8 @@ describe("the rate per pass: a pass that went dark", () => {
       finish();
       await update;
       expect(pushed(h.notified).map((c) => c.description)).toEqual(["dark"]);
+      // Nothing is owed to a pass that is dark, and nothing holds its turn for when it comes back.
+      if (updateRate !== false) expect(await owedMarks(h.issuer.stores, `${ID}:${alice.address.toLowerCase()}`)).toEqual([]);
     });
   }
 });
@@ -1618,11 +1781,13 @@ describe("the rate per pass: a call that never settles", () => {
     await advance(h, 30_000);
     await first;
     expect(h.errors.map(String)).toEqual(["Error: the render did not settle within 30 s"]);
-    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.owedSince).toBeDefined();
+    // Owed again, and the turn it had is given back.
+    expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
     hangs = false;
     shown.state = "b";
     await h.issuer.onPassUpdate(TOKEN_ID);
     expect(pushed(h.notified).map(stateOf)).toEqual(["b"]);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
   });
 
   it("updatesSettled resolves though the push of a put-off update never settles", async () => {
@@ -1651,7 +1816,7 @@ describe("the rate per pass: a call that never settles", () => {
 describe("the rate per pass: the two switches, and a store that does not keep the record whole", () => {
   it("pushUnchanged keeps the rate and pushes every render", async () => {
     const h = harness({ updateRate: { pushUnchanged: true } });
-    expect(h.issuer.config.updateRate).toEqual({ intervalSeconds: 10, pushUnchanged: true });
+    expect(h.issuer.config.updateRate).toEqual({ intervalSeconds: 10, pushUnchanged: true, pushUnchangedAfterSeconds: 3600, timeoutSeconds: 30 });
     await issuePassTo(h, newSigner());
     h.shown.renders.length = 0;
     for (let i = 0; i < 5; i++) await h.issuer.onPassUpdate(TOKEN_ID);
@@ -1681,12 +1846,17 @@ describe("the rate per pass: the two switches, and a store that does not keep th
     await on.issuer.onPassUpdate(TOKEN_ID);
     await on.issuer.onPassUpdate(TOKEN_ID);
     const kept = (await s.stores.passes.get(TOKEN_ID))!;
-    expect([kept.renderedAt, kept.owedSince, kept.pushedDigest].every((v) => v !== undefined)).toBe(true);
+    expect([kept.renderedAt, kept.pushedDigest, kept.pushedAt].every((v) => v !== undefined)).toBe(true);
     // A deploy with the rate off, then one with it on again.
-    await s.instance({ updateRate: false }).issuer.onPassUpdate(TOKEN_ID);
+    const off = s.instance({ updateRate: false });
+    await off.issuer.onPassUpdate(TOKEN_ID);
     const after = (await s.stores.passes.get(TOKEN_ID))!;
-    expect([after.renderedAt, after.owedSince, after.pushedDigest]).toEqual([undefined, undefined, undefined]);
-    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    expect([after.renderedAt, after.pushedDigest, after.pushedAt]).toEqual([undefined, undefined, undefined]);
+    // With no rate nothing is swept. The mark of the signal that was put
+    // off before is answered once when the rate is kept again.
+    expect(await off.issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(await owedMarks(s.stores)).toEqual([]);
   });
 
   it("a store that keeps only the members it knows: every signal is rendered and pushed, and the operator is told once", async () => {
@@ -1696,7 +1866,7 @@ describe("the rate per pass: the two switches, and a store that does not keep th
       ...inner.passes,
       async put(record: PassRecord) {
         // What a table with the columns of 0.5.3 would write.
-        const { renderedAt: _r, owedSince: _o, pushedDigest: _d, ...known } = record;
+        const { renderedAt: _r, pushedDigest: _d, pushedAt: _a, ...known } = record;
         return inner.passes.put(known as PassRecord);
       },
     };
@@ -1714,26 +1884,1118 @@ describe("the rate per pass: the two switches, and a store that does not keep th
     expect(warnings.filter((w) => /did not hand back PassRecord\.renderedAt/.test(w))).toHaveLength(1);
   });
 
-  it("a store that does not keep the owed mark is given no update to keep: the signal is rendered at once", async () => {
-    const inner = memoryStores();
+  it("does not blame the store for a stamp that other instances wrote over, up to three times in a row: it is written again, and the rate is kept", async () => {
+    for (const overwrites of [1, 2, 3]) {
+      const inner = memoryStores();
+      const warnings: string[] = [];
+      // Each of the first writes of a stamp is followed at once by another
+      // instance's write of the whole record, as that instance read it
+      // before any stamp: a card's first moments, with signals on several
+      // instances.
+      let left = overwrites;
+      const passes = {
+        ...inner.passes,
+        async put(record: PassRecord) {
+          await inner.passes.put(record);
+          if (left === 0 || record.renderedAt === undefined) return;
+          left--;
+          const { renderedAt: _r, ...older } = record;
+          await inner.passes.put(older as PassRecord);
+        },
+      };
+      const h = harness({ stores: { ...inner, passes }, onWarning: (w) => warnings.push(w) });
+      await issuePassTo(h, newSigner());
+      h.shown.renders.length = 0;
+      await h.issuer.onPassUpdate(TOKEN_ID);
+      expect((await inner.passes.get(TOKEN_ID))!.renderedAt, String(overwrites)).toBeDefined();
+      h.shown.state = "b";
+      await h.issuer.onPassUpdate(TOKEN_ID);
+      // The second signal was put off: the rate is kept, and nobody was told otherwise.
+      expect(h.shown.renders, String(overwrites)).toHaveLength(1);
+      expect(warnings, String(overwrites)).toEqual([]);
+      await pass(h, INTERVAL_MS);
+      expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    }
+  });
+});
+
+describe("the rate per pass: what a pass is owed is not in its record, so no write of a record takes it off", () => {
+  /// Two instances on one store. The first one's last write of an update
+  ///  (the record, with the digest) can be held in flight, as a slow round
+  ///  trip would hold it.
+  function withSlowWriter() {
+    const s = onOneStore();
+    s.shown.state = "1";
+    const held = { writes: 0, hold: null as Promise<void> | null, release: () => {} };
+    const slow: IssuerStores = {
+      ...s.stores,
+      passes: {
+        ...s.stores.passes,
+        async put(record) {
+          if (held.hold && record.pushedDigest !== undefined) {
+            held.writes++;
+            await held.hold;
+          }
+          return s.stores.passes.put(record);
+        },
+      },
+    };
     const warnings: string[] = [];
+    const onWarning = (w: string) => void warnings.push(w);
+    return { ...s, held, warnings, a: s.instance({ stores: slow, onWarning }), b: s.instance({ onWarning }), onWarning };
+  }
+
+  for (const by of ["timer", "sweep"] as const) {
+    it(`a whole record that another instance writes late takes nothing off what the pass is owed: the ${by} makes the update`, async () => {
+      const t = withSlowWriter();
+      await issuePassTo(t.a, newSigner());
+      t.held.hold = new Promise((resolve) => (t.held.release = resolve));
+      // Signal 1 reaches A: rendered ("1"), pushed, and A's write of the digest is on its way.
+      const first = t.a.issuer.onPassUpdate(TOKEN_ID);
+      await eventually(() => t.held.writes === 1);
+      expect(pushed(t.notified).map(stateOf)).toEqual(["1"]);
+      // The state changes and signal 2 reaches B inside the interval: put off.
+      t.shown.state = "2";
+      await t.b.issuer.onPassUpdate(TOKEN_ID);
+      // A's write lands: the whole record, as A read it before B's signal.
+      t.held.release();
+      t.held.hold = null;
+      await first;
+      // B's mark is not in the record, and is there still; A's own is gone with its update.
+      expect((await owedMarks(t.stores)).map(kindOf)).toEqual(["s"]);
+      if (by === "timer") {
+        t.clock.advance(INTERVAL_MS);
+        await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+        await allSettled(t.clock, t.a.issuer, t.b.issuer);
+      } else {
+        // B is gone, and its timer with it. The sweep runs on a third instance.
+        t.clock.advance(INTERVAL_MS);
+        expect(await t.instance({ onWarning: t.onWarning }).issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+      }
+      expect(pushed(t.notified).map(stateOf)).toEqual(["1", "2"]);
+      expect(await owedMarks(t.stores)).toEqual([]);
+      expect(t.warnings.filter((w) => /PassRecord|owed ledger/.test(w))).toEqual([]);
+    });
+  }
+
+  it("ERC-1155: a transfer log from a block the account did not hold at replaces its acquisition URLs and leaves what the pass is owed", async () => {
+    class Chain extends FakeChain1155 {
+      emptyAt = new Set<string>();
+      override async balanceOf(token: TokenRef, account: Address, blockNumber?: bigint): Promise<bigint> {
+        if (blockNumber !== undefined && this.emptyAt.has(`${blockNumber}`)) {
+          this.reads++;
+          return 0n;
+        }
+        return super.balanceOf(token, account);
+      }
+    }
+    const chain = new Chain();
+    const h = harness({ standard: "erc1155", chain, ...signedOnly });
+    const [alice, bob] = [newSigner(), newSigner()];
+    chain.setBalance(ID, alice.address, 1n);
+    expect((await claim(h, alice, ID)).res.status).toBe(200);
+    const key = `${ID}:${alice.address.toLowerCase()}`;
+    await h.issuer.onPassUpdate(ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    await advance(h, 1000);
+    h.shown.state = "b";
+    await h.issuer.onPassUpdate(ID);
+    expect((await owedMarks(h.issuer.stores, key)).map(kindOf)).toEqual(["s"]);
+    const before = (await h.issuer.stores.passes.get(key))!;
+    // A log from block 50, at which the account held nothing; it holds again now.
+    chain.emptyAt.add("50");
+    expect(await h.issuer.onTransfer(ID, alice.address, bob.address, 50n)).toBe(true);
+    const after = (await h.issuer.stores.passes.get(key))!;
+    // The same card, still issued and live, with new URLs: and still owed its update.
+    expect([after.serial, after.lastIssuedTo, after.dark]).toEqual([before.serial, before.lastIssuedTo, undefined]);
+    expect(after.downloads).not.toEqual(before.downloads);
+    expect((await owedMarks(h.issuer.stores, key)).map(kindOf)).toEqual(["s"]);
+    await pass(h, INTERVAL_MS);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    expect(await owedMarks(h.issuer.stores, key)).toEqual([]);
+  });
+
+  it("kvStores: an owe that fails tells the signal's caller, a signal sent again marks the pass, and the sweep makes the update", async () => {
+    const clock = createClock();
+    const kv = memoryKv({ now: clock.now });
+    let failAdd = false;
+    const flaky: KeyValueStore = {
+      ...kv,
+      async setAdd(key: string, member: string) {
+        // The collection's set, which is what the sweep reads.
+        if (failAdd && key.endsWith(":owed")) {
+          failAdd = false;
+          throw new Error("ECONNRESET");
+        }
+        return kv.setAdd!(key, member);
+      },
+    };
+    const stores = kvStores(flaky, { chainId: 1, contract: CONTRACT });
+    const chain = new FakeChain();
+    chain.clock = clock.now;
+    const shown: Shown = { state: "a", renders: [] };
+    const notified: Notified[] = [];
+    const instance = () => ({ ...buildHarness({ stores, chain, now: clock.now, render: rendering(shown), providers: fakeProviders(notified) }), chain, clock });
+    const [h1, h2] = [instance(), instance()];
+    await issuePassTo(h1, newSigner());
+    await h1.issuer.onPassUpdate(TOKEN_ID);
+    clock.advance(1000);
+    shown.state = "b";
+    failAdd = true;
+    await expect(h1.issuer.onPassUpdate(TOKEN_ID)).rejects.toThrow("ECONNRESET");
+    expect(await stores.passes.owed!()).toEqual([]);
+    // The sender sends the signal again (a webhook redelivery): marked, and listed for the sweep.
+    await h1.issuer.onPassUpdate(TOKEN_ID);
+    expect((await stores.passes.owed!()).map((owed) => owed.key)).toEqual([TOKEN_ID]);
+    // The function that took it is gone (its timer never runs); the sweep runs elsewhere.
+    clock.advance(INTERVAL_MS);
+    expect(await h2.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+    // Nothing is left in either set, the mark of the call that failed included.
+    expect(await stores.passes.owed!()).toEqual([]);
+    expect(await stores.passes.owedMarks!(TOKEN_ID)).toEqual([]);
+  });
+
+  it("kvStores: a mark that a call cut short left in only one of its two sets loses no update, and does not stay", async () => {
+    const s = onOneStore();
+    const a = s.instance();
+    await issuePassTo(a, newSigner());
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    const { serial } = (await s.stores.passes.get(TOKEN_ID))!;
+    const ns = kvKeyNamespace({ chainId: 1, contract: CONTRACT });
+    // In the collection's set alone: the sweep finds it, makes the update, and takes it out.
+    s.shown.state = "b";
+    await s.kv.setAdd!(`${ns}owed`, `${TOKEN_ID}|${serial}.s.0.0.cutshort`);
+    expect(await owedMarks(s.stores)).toEqual([]);
+    s.clock.advance(INTERVAL_MS);
+    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(pushed(s.notified).map(stateOf)).toEqual(["a", "b"]);
+    expect(await s.kv.setMembers!(`${ns}owed`)).toEqual([]);
+    // Under the pass's key alone: the sweep does not see it, and the pass's next update takes it out.
+    await s.kv.setAdd!(`${ns}owed:${TOKEN_ID}`, `${serial}.s.0.0.cutshort`);
+    s.clock.advance(INTERVAL_MS);
+    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    expect(await owedMarks(s.stores)).toEqual([]);
+  });
+
+  it("removes a mark it cannot read, and the mark of a card that is gone, without an update", async () => {
+    const s = onOneStore();
+    const a = s.instance();
+    await issuePassTo(a, newSigner());
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    await s.stores.passes.owe!(TOKEN_ID, "not a mark of this version");
+    await s.stores.passes.owe!(TOKEN_ID, "anEarlierSerial.s.0.0.abc");
+    s.clock.advance(INTERVAL_MS);
+    const renders = s.shown.renders.length;
+    const reads = s.chain.reads;
+    expect(await s.instance().issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    expect(await s.stores.passes.owed!()).toEqual([]);
+    expect([s.shown.renders.length, s.chain.reads]).toEqual([renders, reads]);
+  });
+});
+
+describe("the rate per pass: one instance has a pass's turn at a time", () => {
+  it("of two instances that find a pass due in one moment, one renders and the other stands back: its signal is answered when the interval ends", async () => {
+    const s = onOneStore();
+    s.shown.state = "1";
+    // Instance A's write of the stamp can be held in flight, so that B reads the record without it.
+    const held = { hold: null as Promise<void> | null, release: () => {}, writes: 0 };
+    const slow: IssuerStores = {
+      ...s.stores,
+      passes: {
+        ...s.stores.passes,
+        async put(record) {
+          if (held.hold && record.renderedAt !== undefined) {
+            held.writes++;
+            await held.hold;
+          }
+          return s.stores.passes.put(record);
+        },
+      },
+    };
+    const a = s.instance({ stores: slow });
+    const b = s.instance();
+    await issuePassTo(a, newSigner());
+    s.shown.renders.length = 0;
+    held.hold = new Promise((resolve) => (held.release = resolve));
+    // A has taken the pass's turn and is writing its stamp.
+    const first = a.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => held.writes === 1);
+    // B's signal finds no stamp, so the record says the pass is due. A's mark says the turn is taken.
+    s.shown.state = "2";
+    await b.issuer.onPassUpdate(TOKEN_ID);
+    expect(s.shown.renders).toHaveLength(0);
+    expect((await owedMarks(s.stores)).map(kindOf).sort()).toEqual(["r", "s"]);
+    held.release();
+    held.hold = null;
+    await first;
+    // One render, by A, which read the state after B's signal changed it.
+    expect(s.shown.renders).toHaveLength(1);
+    expect(pushed(s.notified).map(stateOf)).toEqual(["2"]);
+    // B's signal arrived after A took the turn, so A did not answer for it: B does, when the interval ends.
+    expect((await owedMarks(s.stores)).map(kindOf)).toEqual(["s"]);
+    // B looks again a moment later and finds A through. Its own update is an interval away, and it still waits for it.
+    await advance(b, 1000);
+    let settled = false;
+    void b.issuer.updatesSettled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(false);
+    expect(s.shown.renders).toHaveLength(1);
+    s.clock.advance(INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+    await allSettled(s.clock, a.issuer, b.issuer);
+    expect(settled).toBe(true);
+    expect(s.shown.renders).toHaveLength(2);
+    // The same content: rendered, not pushed.
+    expect(pushed(s.notified).map(stateOf)).toEqual(["2"]);
+    expect(await owedMarks(s.stores)).toEqual([]);
+  });
+
+  it("the sweep on two instances at one moment, with a timer pending on a third: one update, one push, and nothing owed after", async () => {
+    const s = onOneStore();
+    const [a, b, c] = [s.instance(), s.instance(), s.instance()];
+    await issuePassTo(a, newSigner());
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    s.clock.advance(1000);
+    s.shown.state = "b";
+    // Put off on A, whose timer stays pending.
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    s.clock.advance(INTERVAL_MS);
+    s.shown.renders.length = 0;
+    const sweeps = await Promise.all([b.issuer.sendOwed(), c.issuer.sendOwed()]);
+    // One of the two made it, or each stood back from the other and one makes it a moment later.
+    expect(sweeps[0]!.made + sweeps[1]!.made).toBeLessThanOrEqual(1);
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+    await allSettled(s.clock, a.issuer, b.issuer, c.issuer);
+    expect(pushed(s.notified).map(stateOf)).toEqual(["a", "b"]);
+    // A's timer found it made: one render in all.
+    expect(s.shown.renders).toHaveLength(1);
+    expect(await owedMarks(s.stores)).toEqual([]);
+    expect(await s.stores.passes.owed!()).toEqual([]);
+  });
+
+  it("an instance that stops in the middle of an update for a signal leaves it owed: the sweep makes it once that update's time is up", async () => {
+    const s = onOneStore();
+    const dying = s.instance({
+      providers: [{ format: "google", confirmsPush: true, acquisitionUrl: async () => "https://pay.google.com/gp/v/save/x", notifyUpdate: () => new Promise<void>(() => {}) }],
+    });
+    await issuePassTo(dying, newSigner());
+    s.shown.state = "b";
+    // The signal is taken at once, the push begins, and the process is gone.
+    void dying.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(async () => (await s.stores.passes.get(TOKEN_ID))!.renderedAt !== undefined);
+    await settle();
+    expect((await owedMarks(s.stores)).map(kindOf)).toEqual(["r"]);
+    const b = s.instance();
+    // Inside the time an update can take, it is that instance's own.
+    s.clock.advance(INTERVAL_MS);
+    expect(await b.issuer.sendOwed()).toEqual({ made: 0, left: 0 });
+    expect(pushed(s.notified)).toEqual([]);
+    // After it, the update is owed like any other.
+    s.clock.advance(90_000);
+    expect(await b.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(pushed(s.notified).map(stateOf)).toEqual(["b"]);
+    expect(await owedMarks(s.stores)).toEqual([]);
+  });
+
+  it("a signal's writes of the record keep to the pass's turn in this process: the stamp of one and the updatedAt of the next are both kept", async () => {
+    const inner = memoryStores();
+    // The write of the stamp can be held in flight.
+    let hold: Promise<void> | null = null;
+    let held = 0;
     const passes = {
       ...inner.passes,
       async put(record: PassRecord) {
-        const { owedSince: _o, ...known } = record;
-        return inner.passes.put(known as PassRecord);
+        if (hold && record.renderedAt !== undefined) {
+          held++;
+          await hold;
+        }
+        return inner.passes.put(record);
       },
     };
-    const h = harness({ stores: { ...inner, passes }, onWarning: (w) => warnings.push(w) });
+    const h = harness({ stores: { ...inner, passes } });
+    await issuePassTo(h, newSigner());
+    let release = () => {};
+    hold = new Promise((resolve) => (release = resolve));
+    // The first signal has the pass's turn and is writing its stamp.
+    const first = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => held === 1);
+    hold = null;
+    // A second signal, a second later, has `updatedAt` to move: it waits its turn.
+    h.clock.advance(1000);
+    const second = h.issuer.onPassUpdate(TOKEN_ID);
+    await settle();
+    release();
+    await Promise.all([first, second]);
+    const record = (await inner.passes.get(TOKEN_ID))!;
+    expect(record.renderedAt).toBeDefined();
+    expect(record.updatedAt).toBe(Math.floor(h.clock.now() / 1000));
+  });
+
+  it("three signals for one pass taken together in one process: one render now, one when the interval ends", async () => {
+    const h = harness();
+    await issuePassTo(h, newSigner());
+    h.shown.renders.length = 0;
+    await Promise.all([h.issuer.onPassUpdate(TOKEN_ID), h.issuer.onPassUpdate(TOKEN_ID), h.issuer.onPassUpdate(TOKEN_ID)]);
+    expect(h.shown.renders).toHaveLength(1);
+    expect((await owedMarks(h.issuer.stores)).map(kindOf)).toEqual(["s", "s"]);
+    await pass(h, INTERVAL_MS);
+    expect(h.shown.renders).toHaveLength(2);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+  });
+
+  it("kvStores under ERC-1155: the sweep on another instance finds the owed pass by its id and account, and makes it for that account only", async () => {
+    const chain = new FakeChain1155();
+    const s = onOneStore({ standard: "erc1155", chain, ...signedOnly });
+    chain.clock = s.clock.now;
+    const [h1, h2] = [s.instance(), s.instance()];
+    const [alice, bob] = [newSigner(), newSigner()];
+    for (const who of [alice, bob]) {
+      chain.setBalance(ID, who.address, 1n);
+      expect((await claim(h1, who, ID)).res.status).toBe(200);
+    }
+    await h1.issuer.onPassUpdate(ID);
+    s.clock.advance(INTERVAL_MS + 1000);
+    // Only alice's pass is updated again (a transfer that names her), and then put off.
+    await h1.issuer.onTransfer(ID, alice.address, newSigner().address);
+    s.clock.advance(1000);
+    s.shown.state = "b";
+    await h1.issuer.onTransfer(ID, alice.address, newSigner().address);
+    const key = `${ID}:${alice.address.toLowerCase()}`;
+    expect((await s.stores.passes.owed!()).map((owed) => owed.key)).toEqual([key]);
+    s.clock.advance(INTERVAL_MS);
+    const before = s.notified.length;
+    expect(await h2.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(
+      s.notified
+        .slice(before)
+        .filter((n) => n.format === "google")
+        .map((n) => [n.ctx.owner, stateOf(n.ctx.content)]),
+    ).toEqual([[alice.address, "b"]]);
+    expect(await s.stores.passes.owed!()).toEqual([]);
+  });
+
+  it("the clock going backwards holds a pass one interval and no longer, and leaves nothing owed", async () => {
+    const h = harness();
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // An hour back.
+    h.clock.advance(-3_600_000);
+    h.shown.state = "b";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, INTERVAL_MS - 1);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    await advance(h, 1001);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+    // Owed, and then the clock steps back before the timer runs.
+    await advance(h, INTERVAL_MS);
+    h.shown.state = "c";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, 1000);
+    h.shown.state = "d";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    h.clock.advance(-3_600_000);
+    await advance(h, INTERVAL_MS);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b", "c"]);
+    await advance(h, INTERVAL_MS + 1000);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b", "c", "d"]);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+  });
+});
+
+describe("the rate per pass: a push that did not land is sent again, and not for ever", () => {
+  /// A provider that refuses its next `refuse` pushes.
+  function refusing() {
+    const notified: Notified[] = [];
+    const [google] = fakeProviders(notified) as [IssuerProvider];
+    const state = { refuse: 0 };
+    const provider: IssuerProvider = {
+      ...google,
+      async notifyUpdate(ctx: PassContext) {
+        if (state.refuse > 0) {
+          state.refuse--;
+          throw new Error("503 from the platform");
+        }
+        return google.notifyUpdate!(ctx);
+      },
+    };
+    return { provider, notified, state };
+  }
+
+  for (const by of ["timer", "sweep"] as const) {
+    it(`the refused push of an update that was put off leaves the pass owed: the ${by} sends it again`, async () => {
+      const { provider, notified, state } = refusing();
+      const h = harness({ providers: [provider] });
+      await issuePassTo(h, newSigner());
+      await h.issuer.onPassUpdate(TOKEN_ID);
+      await advance(h, 1000);
+      h.shown.state = "b";
+      await h.issuer.onPassUpdate(TOKEN_ID);
+      state.refuse = 1;
+      await pass(h, INTERVAL_MS - 1000);
+      expect(h.errors.map(String)).toEqual(["Error: 503 from the platform"]);
+      expect(pushed(notified).map(stateOf)).toEqual(["a"]);
+      // Owed still: the mark of the signal gave way to one that counts the try.
+      expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
+      if (by === "timer") {
+        await advance(h, INTERVAL_MS);
+        await eventually(() => pushed(notified).length === 2);
+      } else {
+        // Not before its back off has ended, however often the sweep runs.
+        h.clock.advance(INTERVAL_MS - 1000);
+        expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+        h.clock.advance(1000);
+        expect(await h.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+      }
+      expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+      await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
+      expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeDefined();
+    });
+  }
+
+  it("a push that is refused again waits twice as long for its next try, and a signal that arrives meanwhile does not start the count again", async () => {
+    const { provider, notified, state } = refusing();
+    const h = harness({ providers: [provider] });
+    await issuePassTo(h, newSigner());
+    state.refuse = 3;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await owedMarks(h.issuer.stores)).map(triesOf)).toEqual([1]);
+    await advance(h, INTERVAL_MS);
+    await eventually(() => h.errors.length === 2);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).map(triesOf).join() === "2");
+    // Its next try is two intervals on. A signal meanwhile is put off beside the mark that counts...
+    await advance(h, 5000);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await owedMarks(h.issuer.stores)).map(triesOf).sort()).toEqual([0, 2]);
+    expect(h.errors).toHaveLength(2);
+    // ...and is answered when the pass's interval ends, by a try like any other: the third.
+    await advance(h, 5000);
+    await eventually(() => h.errors.length === 3);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).map(triesOf).join() === "3");
+    expect(pushed(notified)).toEqual([]);
+    // The fourth, four intervals after the third and not a moment before, is taken.
+    await advance(h, 4 * INTERVAL_MS - 1);
+    expect(h.shown.renders.filter((r) => !r.superseded)).toHaveLength(4);
+    await advance(h, 1);
+    await eventually(() => pushed(notified).length === 1);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
+  });
+
+  it("a render that throws every time is given up after ten tries, whether the timer or the sweep makes them, and is in the ledger no more", async () => {
+    let renders = 0;
+    let throws = false;
+    const s = onOneStore({
+      render: (ctx) => {
+        renders++;
+        if (throws) throw new Error("render bug");
+        return { serial: ctx.serial, organizationName: "Example", description: "live", title: "Pet" };
+      },
+    });
+    const a = s.instance();
+    await issuePassTo(a, newSigner());
+    throws = true;
+    renders = 0;
+    // The signal's own render is the first try. Its process is gone after it: the sweep makes the rest.
+    await a.issuer.onPassUpdate(TOKEN_ID);
+    const sweeper = s.instance();
+    const sweeps: Array<{ made: number; left: number }> = [];
+    // A sweep every minute, for three hours.
+    for (let minute = 0; minute < 180; minute++) {
+      s.clock.advance(60_000);
+      sweeps.push(await sweeper.issuer.sendOwed());
+    }
+    expect(renders).toBe(10);
+    expect(a.errors.concat(sweeper.errors).map(String).filter((e) => /given up after 10 tries/.test(e))).toHaveLength(1);
+    expect(await s.stores.passes.owed!()).toEqual([]);
+    // Once it is given up the sweep has nothing to do.
+    expect(sweeps.at(-1)).toEqual({ made: 0, left: 0 });
+    expect(sweeps.filter((sweep) => sweep.left === 1).length).toBeGreaterThan(0);
+  });
+
+  it("waits an hour at most between two tries, whatever the interval", async () => {
+    const { provider, notified, state } = refusing();
+    const h = harness({ providers: [provider], updateRate: { intervalSeconds: 1800 } });
+    await issuePassTo(h, newSigner());
+    state.refuse = 3;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // The second try after one interval, the third after two: an hour.
+    await advance(h, 1_800_000);
+    await eventually(() => h.errors.length === 2);
+    await advance(h, 3_600_000);
+    await eventually(() => h.errors.length === 3);
+    // The fourth after an hour again, not after four intervals.
+    await advance(h, 3_599_000);
+    expect(pushed(notified)).toEqual([]);
+    await advance(h, 1000);
+    await eventually(() => pushed(notified).length === 1);
+  });
+
+  it("the sweep writes nothing for a pass that is not due: neither inside its interval nor inside the back off of a try that failed", async () => {
+    const { stores, counts, reset } = countingStores();
+    const { provider, notified, state } = refusing();
+    const h = harness({ stores, providers: [provider] });
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    h.clock.advance(1000);
+    h.shown.state = "b";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // Inside the interval: one read of the record, and that is all.
+    reset();
+    expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+    expect(counts).toEqual({ gets: 1, puts: 0, owes: 0, settles: 0, lists: 0 });
+    // The interval ends, and the push is refused twice: the third try is twenty seconds after the second.
+    state.refuse = 2;
+    h.clock.advance(INTERVAL_MS - 1000);
+    expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+    h.clock.advance(INTERVAL_MS);
+    expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+    expect((await owedMarks(stores)).map(triesOf)).toEqual([2]);
+    // Fifteen seconds on, the pass's interval has ended and its back off has not.
+    h.clock.advance(15_000);
+    reset();
+    expect(await h.issuer.sendOwed()).toEqual({ made: 0, left: 1 });
+    expect(counts).toEqual({ gets: 1, puts: 0, owes: 0, settles: 0, lists: 0 });
+    h.clock.advance(5000);
+    expect(await h.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+  });
+
+  it("a try that is due sooner than the timer that is set takes the timer over", async () => {
+    const { provider, notified, state } = refusing();
+    const h = harness({ providers: [provider] });
+    await issuePassTo(h, newSigner());
+    // Three refusals: the timer is set for the fourth try, forty seconds after the third.
+    state.refuse = 3;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, INTERVAL_MS);
+    await eventually(() => h.errors.length === 2);
+    await advance(h, 2 * INTERVAL_MS);
+    await eventually(() => h.errors.length === 3);
+    await eventually(async () => (await owedMarks(h.issuer.stores)).map(triesOf).join() === "3");
+    // Fifteen seconds on a signal's own update is taken: nothing is owed, and that timer is still set.
+    await advance(h, 15_000);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(notified).map(stateOf)).toEqual(["a"]);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+    // Eleven seconds on a signal's update is refused: its next try is ten seconds away, before that timer.
+    await advance(h, 11_000);
+    h.shown.state = "b";
+    state.refuse = 1;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await owedMarks(h.issuer.stores)).map(triesOf)).toEqual([1]);
+    await advance(h, 9_999);
+    expect(pushed(notified).map(stateOf)).toEqual(["a"]);
+    await advance(h, 1);
+    await eventually(() => pushed(notified).length === 2);
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+  });
+});
+
+describe("the rate per pass: what is taken for pushed", () => {
+  it("a push given up at the limit that lands late, after a newer one: nothing is taken for pushed any more, and the pass is pushed once more", async () => {
+    const card: string[] = [];
+    let hangNext = false;
+    let land = () => {};
+    const provider: IssuerProvider = {
+      format: "google",
+      confirmsPush: true,
+      async acquisitionUrl() {
+        return "https://pay.google.com/gp/v/save/x";
+      },
+      notifyUpdate(ctx: PassContext) {
+        const state = String(stateOf(ctx.content));
+        if (!hangNext) {
+          card.push(state);
+          return Promise.resolve();
+        }
+        hangNext = false;
+        return new Promise<void>((resolve) => {
+          land = () => {
+            card.push(state);
+            resolve();
+          };
+        });
+      },
+    };
+    const h = harness({ providers: [provider] });
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await pass(h, INTERVAL_MS);
+    h.shown.state = "b";
+    hangNext = true;
+    const stuck = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => !hangNext);
+    await advance(h, 30_000);
+    await stuck;
+    expect(h.errors.map(String)).toEqual(["Error: the push did not settle within 30 s"]);
+    h.shown.state = "c";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(card).toEqual(["a", "c"]);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeDefined();
+    // The timer of the push that was given up runs, finds the update made, and is done.
+    await advance(h, INTERVAL_MS);
+    expect(vi.getTimerCount()).toBe(0);
+    // The write that was given up lands now, over "c".
+    land();
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 1);
+    expect(card).toEqual(["a", "c", "b"]);
+    const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
+    expect([record.pushedDigest, record.pushedAt]).toEqual([undefined, undefined]);
+    // The state is still "c": it is pushed again, with no signal.
+    await advance(h, INTERVAL_MS);
+    await eventually(() => card.length === 4);
+    expect(card.at(-1)).toBe("c");
+    await eventually(async () => (await owedMarks(h.issuer.stores)).length === 0);
+  });
+
+  it("takes nothing for pushed beside a provider that does not say when a push did not land: every update is pushed, and the operator is told once", async () => {
+    const card: string[] = [];
+    let up = true;
+    // A provider written before `confirmsPush`: "a push failure never fails the caller".
+    const old: IssuerProvider = {
+      format: "apple",
+      async passFile(ctx: PassContext) {
+        return { body: new TextEncoder().encode(ctx.content.serial), contentType: "application/vnd.apple.pkpass" };
+      },
+      async notifyUpdate(ctx: PassContext) {
+        if (up) card.push(String(stateOf(ctx.content)));
+      },
+    };
+    const warnings: string[] = [];
+    const h = harness({ providers: [old], onWarning: (w) => warnings.push(w) });
+    expect(warnings.filter((w) => /"apple" does not set confirmsPush/.test(w))).toHaveLength(1);
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await pass(h, INTERVAL_MS);
+    h.shown.state = "b";
+    up = false;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    up = true;
+    await pass(h, INTERVAL_MS);
+    // The push of "b" was lost and nobody was told. The next signal sends it all the same.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(card).toEqual(["a", "b"]);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
+    // The rate is kept all the same.
+    h.shown.renders.length = 0;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(h.shown.renders).toHaveLength(0);
+    // Beside a provider that does say, one that does not is enough; and the issuer told to push everything is not warned.
+    const more: string[] = [];
+    harness({ providers: [fakeProviders([])[0]!, old], onWarning: (w) => more.push(w) });
+    harness({ providers: [old], updateRate: { pushUnchanged: true }, onWarning: (w) => more.push(w) });
+    harness({ providers: [old], updateRate: false, onWarning: (w) => more.push(w) });
+    harness({ onWarning: (w) => more.push(w) });
+    expect(more.filter((w) => /confirmsPush/.test(w))).toHaveLength(1);
+  });
+
+  it("believes the digest of the last push for an hour: after it, unchanged content is pushed once more", async () => {
+    const h = harness();
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    const pushedAt = (await h.issuer.stores.passes.get(TOKEN_ID))!.pushedAt!;
+    expect(pushedAt).toBe(Math.floor(h.clock.now() / 1000));
+    // A second short of the hour: unchanged, not pushed.
+    await pass(h, 3_599_000);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified)).toHaveLength(1);
+    // The hour is up: the next update is pushed whatever it renders, and the hour starts again.
+    await pass(h, INTERVAL_MS);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "a"]);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedAt).toBe(pushedAt + 3609);
+    await pass(h, INTERVAL_MS);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified)).toHaveLength(2);
+  });
+
+  it("takes how long the digest is believed, from a second to a day", async () => {
+    const h = harness({ updateRate: { pushUnchangedAfterSeconds: 60 } });
+    await issuePassTo(h, newSigner());
+    for (let i = 0; i < 13; i++) {
+      await h.issuer.onPassUpdate(TOKEN_ID);
+      await pass(h, INTERVAL_MS);
+    }
+    // Thirteen signals over two minutes, ten seconds apart: pushed at 0, 60 and 120 seconds.
+    expect(pushed(h.notified)).toHaveLength(3);
+    expect(harness({ updateRate: { pushUnchangedAfterSeconds: 86_400 } }).issuer.config.updateRate).toMatchObject({ pushUnchangedAfterSeconds: 86_400 });
+    for (const pushUnchangedAfterSeconds of [0, -1, 1.5, 86_401]) expect(() => harness({ updateRate: { pushUnchangedAfterSeconds } }), String(pushUnchangedAfterSeconds)).toThrow(IssuerConfigError);
+  });
+
+  it("with pushUnchanged, a manifest or a pass file handed out is not compared with anything", async () => {
+    let asked = 0;
+    const notified: Notified[] = [];
+    const providers = fakeProviders(notified).map((p) => ({ ...p, pushInputs: () => void asked++ }));
+    for (const updateRate of [{ pushUnchanged: true }, {}] as const) {
+      asked = 0;
+      const h = harness({ providers, updateRate });
+      const owner = newSigner();
+      await issuePassTo(h, owner);
+      await claim(h, owner);
+      // The comparison is what asks a provider for its push inputs.
+      expect(asked > 0, JSON.stringify(updateRate)).toBe(updateRate.pushUnchanged !== true);
+    }
+  });
+});
+
+describe("the rate per pass: a read that never settles, and the limit an integrator sets", () => {
+  class Hanging extends FakeChain {
+    hang: string | null = null;
+    override async ownerOf(token: TokenRef): Promise<Address | null> {
+      if (this.hang === token.tokenId) return new Promise<Address | null>(() => {});
+      return super.ownerOf(token);
+    }
+  }
+
+  it("gives up a fresh read that does not settle: the passes behind it are made when the limit is up, and its own update is tried again later", async () => {
+    const chain = new Hanging();
+    const h = { ...harness({ chain }), chain };
+    chain.clock = h.clock.now;
+    const other = String(BigInt(TOKEN_ID) + 1n);
+    await issuePassTo(h, newSigner());
+    await issuePassTo(h, newSigner(), other);
+    await h.issuer.onPassUpdate(TOKEN_ID, other);
+    await advance(h, 1000);
+    h.shown.state = "b";
+    await h.issuer.onPassUpdate(TOKEN_ID, other);
+    chain.hang = TOKEN_ID;
+    const statesOf = (id: string) => h.notified.filter((n) => n.format === "google" && n.ctx.token.tokenId === id).map((n) => stateOf(n.ctx.content));
+    // Both fall due together. The first one's read hangs.
+    await advance(h, INTERVAL_MS - 1000);
+    await advance(h, 29_000);
+    expect(statesOf(other)).toEqual(["a"]);
+    expect(h.errors).toEqual([]);
+    await advance(h, 1000);
+    await eventually(() => statesOf(other).length === 2);
+    expect(statesOf(other)).toEqual(["a", "b"]);
+    expect(h.errors.map(String)).toEqual(["Error: the read did not settle within 30 s"]);
+    // The pass whose read hung is owed still, with the try counted, and is made when the chain answers.
+    expect((await owedMarks(h.issuer.stores)).map((m) => [kindOf(m), triesOf(m)])).toEqual([["s", 1]]);
+    chain.hang = null;
+    await advance(h, INTERVAL_MS);
+    await eventually(() => statesOf(TOKEN_ID).length === 2);
+    expect(statesOf(TOKEN_ID)).toEqual(["a", "b"]);
+    // And this process goes on making the updates it puts off.
+    await advance(h, INTERVAL_MS);
+    h.shown.state = "c";
+    await h.issuer.onPassUpdate(other);
+    await advance(h, 1000);
+    h.shown.state = "d";
+    await h.issuer.onPassUpdate(other);
+    await pass(h, INTERVAL_MS);
+    expect(statesOf(other)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("the sweep starts from another pass each run, so one that runs to its limit is not ahead of the same passes every time", async () => {
+    const order: string[] = [];
+    const s = onOneStore({ render: (ctx) => ({ serial: ctx.serial, organizationName: "Example", description: "live", title: `Pet ${order.push(ctx.token.tokenId)}` }) });
+    const a = s.instance();
+    const owner = newSigner();
+    for (const id of ["1", "2", "3"]) await issuePassTo(a, owner, id);
+    const random = vi.spyOn(Math, "random");
+    try {
+      for (const [at, expected] of [
+        [0, ["1", "2", "3"]],
+        [0.4, ["2", "3", "1"]],
+        [0.99, ["3", "1", "2"]],
+      ] as const) {
+        s.clock.advance(INTERVAL_MS);
+        await a.issuer.onPassUpdate(1, 3);
+        s.clock.advance(1000);
+        await a.issuer.onPassUpdate(1, 3);
+        s.clock.advance(INTERVAL_MS);
+        // The store lists them in the order they were marked.
+        expect((await s.stores.passes.owed!()).map((owed) => owed.key)).toEqual(["1", "2", "3"]);
+        order.length = 0;
+        random.mockReturnValue(at);
+        expect(await s.instance().issuer.sendOwed()).toEqual({ made: 3, left: 0 });
+        random.mockReset();
+        expect(order, String(at)).toEqual(expected);
+      }
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it("takes the limit of a read, a render and a push from the configuration", async () => {
+    const shown: Shown = { state: "a", renders: [] };
+    let slow = 0;
+    let begun = 0;
+    const h = buildHarness({
+      updateRate: { timeoutSeconds: 120 },
+      render: async (ctx) => {
+        // Art made on demand: slower than the default limit.
+        if (slow > 0) {
+          begun++;
+          await new Promise((resolve) => setTimeout(resolve, slow));
+        }
+        return rendering(shown)(ctx);
+      },
+    });
+    expect(h.issuer.config.updateRate).toMatchObject({ timeoutSeconds: 120 });
+    await issuePassTo(h, newSigner());
+    slow = 100_000;
+    const update = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => begun === 1);
+    await advance(h, 100_000);
+    await update;
+    expect(h.errors).toEqual([]);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    // Past the limit it is given up, as under the default.
+    slow = 130_000;
+    shown.state = "b";
+    const late = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => begun === 2);
+    await advance(h, 119_999);
+    expect(h.errors).toEqual([]);
+    await advance(h, 1);
+    await late;
+    expect(h.errors.map(String)).toEqual(["Error: the render did not settle within 120 s"]);
+    for (const timeoutSeconds of [0, -1, 1.5, 601]) expect(() => harness({ updateRate: { timeoutSeconds } }), String(timeoutSeconds)).toThrow(IssuerConfigError);
+  });
+
+  it("updatesSettled waits for one try at an update, not for the tries after one that failed", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let throws = false;
+    const h = buildHarness({
+      now: () => Date.now(),
+      render: (ctx) => {
+        if (throws) throw new Error("render bug");
+        return { serial: ctx.serial, organizationName: "Example", description: "live", title: "Pet" };
+      },
+    });
+    h.chain.clock = () => Date.now();
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await vi.advanceTimersByTimeAsync(1000);
+    throws = true;
+    // Put off: the try is nine seconds on, and will fail.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    const began = Date.now();
+    let waited: number | undefined;
+    void h.issuer.updatesSettled().then(() => (waited = Date.now() - began));
+    for (let i = 0; i < 60 && waited === undefined; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      await settle(3);
+    }
+    expect(h.errors.map(String)).toEqual(["Error: render bug"]);
+    expect(waited).toBeGreaterThanOrEqual(9_000);
+    expect(waited).toBeLessThan(12_000);
+    // The next try is this process's to make if it lives, and the sweep's if it does not.
+    expect((await owedMarks(h.issuer.stores)).map(triesOf)).toEqual([1]);
+  });
+});
+
+describe("the rate per pass: timers, and what a try costs when there is nothing for it to do", () => {
+  it("two instances whose marks land in the same moment each stand back from the other: one of them makes the update a moment later, and there is one render", async () => {
+    const s = onOneStore();
+    // Each instance's first read of the pass's marks waits until both have
+    // reached it: by then each has added its own.
+    let reached = 0;
+    let open = () => {};
+    const both = new Promise<void>((resolve) => (open = resolve));
+    const gated = (): IssuerStores => {
+      let first = true;
+      return {
+        ...s.stores,
+        passes: {
+          ...s.stores.passes,
+          async owedMarks(key: string) {
+            if (first) {
+              first = false;
+              if (++reached === 2) open();
+              await both;
+            }
+            return s.stores.passes.owedMarks!(key);
+          },
+        },
+      };
+    };
+    const a = s.instance({ stores: gated() });
+    const b = s.instance({ stores: gated() });
+    await issuePassTo(a, newSigner());
+    s.shown.renders.length = 0;
+    await Promise.all([a.issuer.onPassUpdate(TOKEN_ID), b.issuer.onPassUpdate(TOKEN_ID)]);
+    // Neither rendered: each found the other's mark. Both signals are put off.
+    expect(s.shown.renders).toHaveLength(0);
+    expect((await owedMarks(s.stores)).map(kindOf)).toEqual(["s", "s"]);
+    // Each looks again within a second, and not after the same time: one makes the update.
+    await allSettled(s.clock, a.issuer, b.issuer);
+    expect(s.shown.renders).toHaveLength(1);
+    expect(pushed(s.notified).map(stateOf)).toEqual(["a"]);
+    expect(await owedMarks(s.stores)).toEqual([]);
+  });
+
+  it("a try at an owed update writes nothing while another update has the pass's turn, and costs one read where nothing is owed any more", async () => {
+    const { stores, counts, reset } = countingStores();
+    const shown: Shown = { state: "1", renders: [] };
+    let slow: Promise<void> | undefined;
+    const h = buildHarness({
+      stores,
+      render: async (ctx) => {
+        const content = await rendering(shown)(ctx);
+        await slow;
+        return content;
+      },
+    });
+    await issuePassTo(h, newSigner());
+    let finish = () => {};
+    slow = new Promise((resolve) => (finish = resolve));
+    const first = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => shown.renders.length === 2);
+    await advance(h, 1000);
+    slow = undefined;
+    shown.state = "2";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // The interval ends while the first update still has the turn: the timer looks, and looks again.
+    reset();
+    await advance(h, INTERVAL_MS - 1000);
+    await advance(h, 3000);
+    expect(counts.lists).toBeGreaterThan(1);
+    expect({ ...counts, lists: 0 }).toEqual({ gets: 0, puts: 0, owes: 0, settles: 0, lists: 0 });
+    finish();
+    await first;
+    await pass(h, 1000);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["1", "2"]);
+    // A signal's own update answers a mark before the mark's timer runs.
+    await advance(h, INTERVAL_MS);
+    shown.state = "3";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    h.clock.advance(1000);
+    shown.state = "4";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    h.clock.advance(INTERVAL_MS);
+    shown.state = "5";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["1", "2", "3", "5"]);
+    // The timer then finds nothing owed, for one read of the ledger.
+    reset();
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+    await settle();
+    expect(counts).toEqual({ gets: 0, puts: 0, owes: 0, settles: 0, lists: 1 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a timer that finds only a mark it cannot read removes it and is done", async () => {
+    const h = harness();
     await issuePassTo(h, newSigner());
     await h.issuer.onPassUpdate(TOKEN_ID);
     h.shown.state = "b";
     await h.issuer.onPassUpdate(TOKEN_ID);
-    h.shown.state = "c";
+    const [mark] = await owedMarks(h.issuer.stores);
+    await h.issuer.stores.passes.settleOwed!(TOKEN_ID, [mark!]);
+    await h.issuer.stores.passes.owe!(TOKEN_ID, "a mark of some other version");
+    h.shown.renders.length = 0;
+    await advance(h, INTERVAL_MS);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+    expect(h.shown.renders).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a try does not come before the back off of the one that failed has ended, whatever timer runs it, and updatesSettled does not wait for it", async () => {
+    const h = harness();
+    await issuePassTo(h, newSigner());
     await h.issuer.onPassUpdate(TOKEN_ID);
-    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b", "c"]);
-    expect(warnings.filter((w) => /did not hand back PassRecord\.owedSince/.test(w))).toHaveLength(1);
-    // Nothing waits on a timer.
-    await h.issuer.updatesSettled();
+    h.shown.state = "b";
+    // Put off: a signal's timer, for the end of the interval.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // Another instance tried the update meanwhile and failed twice: the
+    // signal's mark gave way to one that waits forty seconds.
+    const [mark] = await owedMarks(h.issuer.stores);
+    const serial = mark!.split(".")[0];
+    await h.issuer.stores.passes.owe!(TOKEN_ID, `${serial}.s.2.${Math.ceil(h.clock.now() / 1000) + 40}.byhand`);
+    await h.issuer.stores.passes.settleOwed!(TOKEN_ID, [mark!]);
+    h.shown.renders.length = 0;
+    await advance(h, INTERVAL_MS);
+    expect(h.shown.renders).toHaveLength(0);
+    // The timer looks again when the back off ends, and nobody is kept waiting for that.
+    let settled = false;
+    void h.issuer.updatesSettled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(true);
+    await advance(h, 29_000);
+    expect(h.shown.renders).toHaveLength(0);
+    await advance(h, 1000);
+    await eventually(() => pushed(h.notified).length === 2);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
+  });
+
+  it("the timer of a signal that is put off takes over one that only looks again: updatesSettled waits for its update", async () => {
+    let renderFails = false;
+    const shown: Shown = { state: "a", renders: [] };
+    const h = buildHarness({
+      render: (ctx) => {
+        if (renderFails) throw new Error("render bug");
+        return rendering(shown)(ctx);
+      },
+    });
+    await issuePassTo(h, newSigner());
+    renderFails = true;
+    // Fails: owed again, on a timer nobody waits for.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    let early = false;
+    void h.issuer.updatesSettled().then(() => (early = true));
+    await settle();
+    expect(early).toBe(true);
+    renderFails = false;
+    await advance(h, 1000);
+    shown.state = "b";
+    // Put off: this update is promised to its caller.
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    let settled = false;
+    void h.issuer.updatesSettled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(false);
+    await advance(h, INTERVAL_MS - 1000);
+    await eventually(() => settled);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["b"]);
+  });
+
+  it("the limit of a try's read ends with the read: the render after it has a limit of its own", async () => {
+    class Slow extends FakeChain {
+      delayNext = 0;
+      override async ownerOf(token: TokenRef): Promise<Address | null> {
+        const delay = this.delayNext;
+        this.delayNext = 0;
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        return super.ownerOf(token);
+      }
+    }
+    const chain = new Slow();
+    const shown: Shown = { state: "a", renders: [] };
+    let slowRender = 0;
+    let begun = 0;
+    const h = {
+      ...buildHarness({
+        chain,
+        render: async (ctx) => {
+          if (slowRender > 0) {
+            begun++;
+            await new Promise((resolve) => setTimeout(resolve, slowRender));
+          }
+          return rendering(shown)(ctx);
+        },
+      }),
+      chain,
+    };
+    chain.clock = h.clock.now;
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await advance(h, 1000);
+    shown.state = "b";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    // The try begins when the interval ends. Its read takes twenty seconds, and then its render twenty more.
+    chain.delayNext = 20_000;
+    slowRender = 20_000;
+    await advance(h, INTERVAL_MS - 1000);
+    await advance(h, 20_000);
+    await eventually(() => begun === 1);
+    await advance(h, 20_000);
+    await eventually(() => pushed(h.notified).length === 2);
+    expect(h.errors).toEqual([]);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
   });
 });

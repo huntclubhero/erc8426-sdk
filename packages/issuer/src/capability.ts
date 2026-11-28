@@ -149,6 +149,12 @@ export function newAttempt(): string {
   return randomBase64Url(9);
 }
 
+/// A fresh value that makes one owed mark unlike every other (see
+///  `PassStore.owe`): 72 random bits, base64url.
+export function newMarkId(): string {
+  return randomBase64Url(9);
+}
+
 /// The built-in confirm page for a link opened from a pass. It is inert: the
 ///  action runs only when the form is submitted, which keeps the GET free of
 ///  side effects for devices, previewers and crawlers that prefetch links.

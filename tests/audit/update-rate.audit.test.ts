@@ -68,6 +68,45 @@ describe("AUDIT update rate: the Apple provider", () => {
     await signal();
     expect(pushes).toHaveLength(3);
   });
+
+  it("a push APNs refuses for the provider's own key is not remembered as pushed: once the key is put right the issuer sends it, with no signal", async () => {
+    const reached: string[] = [];
+    let keyIsWrong = false;
+    const shown = { state: "a" };
+    const apple = appleFormatProvider({
+      passTypeIdentifier: "pass.example.audit",
+      teamIdentifier: "TEAM123456",
+      certificates: {} as never,
+      origin: "https://issuer.example",
+      apns: {
+        async pushPassUpdate() {
+          // What the APNs client hands back for a key APNs does not accept: nothing to send again as it stands.
+          if (keyIsWrong) return [{ token: "device-1", ok: false, status: 403, reason: "InvalidProviderToken", retryable: false }];
+          reached.push(shown.state);
+          return [{ token: "device-1", ok: true, status: 200 }];
+        },
+      } as never,
+    });
+    const h = buildHarness({ providers: [apple as unknown as IssuerProvider], render: rendering(shown) });
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    h.clock.advance(INTERVAL_MS);
+    shown.state = "b";
+    keyIsWrong = true;
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(reached).toEqual(["a"]);
+    expect(h.errors.map(String)).toEqual([expect.stringMatching(/did not reach 1 of 1 device\(s\): InvalidProviderToken/)]);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
+    // The operator puts the key right. The state is still "b", and no signal comes: the sweep sends it.
+    keyIsWrong = false;
+    h.clock.advance(INTERVAL_MS);
+    expect(await h.issuer.sendOwed()).toEqual({ made: 1, left: 0 });
+    expect(reached).toEqual(["a", "b"]);
+    // Delivered now: the same content is not pushed again.
+    h.clock.advance(INTERVAL_MS);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(reached).toEqual(["a", "b"]);
+  });
 });
 
 describe("AUDIT update rate: the Google provider", () => {
