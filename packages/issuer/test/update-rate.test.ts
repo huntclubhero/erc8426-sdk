@@ -3355,8 +3355,8 @@ describe("the rate per pass: a store call that fails, a turn that is held long, 
 describe("the rate per pass: a rotation on another instance is never undone by an update", () => {
   /// Two instances on one store. A's first write of a record that `holds`
   ///  names after `arm` is held in flight, while B sees a sale and rotates.
-  ///  Every push is noted with the instance, the serial and whether it was
-  ///  voided.
+  ///  Every push is noted with the instance, the serial, whether it was
+  ///  voided and what the card shows (live, dark or superseded).
   function twoOnOneStore(holds: (record: PassRecord) => boolean, more: Partial<CreateIssuerOptions> & { chain?: FakeChain } = {}) {
     const clock = createClock();
     const chain = more.chain ?? new FakeChain();
@@ -3378,14 +3378,14 @@ describe("the rate per pass: a rotation on another instance is never undone by a
         },
       },
     };
-    const pushes: Array<{ by: string; serial: string; voided: boolean }> = [];
+    const pushes: Array<{ by: string; serial: string; voided: boolean; shows: string | undefined }> = [];
     const providers = (by: string): IssuerProvider[] => [
       {
         format: "google",
         confirmsPush: true,
         acquisitionUrl: async () => "https://pay.google.com/gp/v/save/x",
         async notifyUpdate(ctx: PassContext) {
-          pushes.push({ by, serial: ctx.content.serial, voided: ctx.content.voided === true });
+          pushes.push({ by, serial: ctx.content.serial, voided: ctx.content.voided === true, shows: ctx.content.description });
         },
       },
     ];
@@ -3452,6 +3452,35 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     const after = (await t.base.passes.get(key))!;
     expect(after.serial).not.toBe(s1);
     expect(after.lastIssuedTo).toBeNull();
+  });
+
+  it("ERC-1155: a pass that another instance takes dark while a transfer's update writes its stamp: the update reads the balance again in its turn, nothing live follows the dark push, and the record stays dark", async () => {
+    const chain = new FakeChain1155();
+    const t = twoOnOneStore((record) => record.renderedAt !== undefined && record.pushedDigest === undefined, { standard: "erc1155", ...signedOnly, chain });
+    const [alice, bob] = [newSigner(), newSigner()];
+    chain.setBalance(ID, alice.address, 1n);
+    expect((await claim(t.a, alice, ID)).res.status).toBe(200);
+    const key = `${ID}:${alice.address.toLowerCase()}`;
+    const s1 = (await t.base.passes.get(key))!.serial;
+    t.clock.advance(20_000);
+    t.arm();
+    // Bob sends Alice a unit: A's holdings check reads that she holds, and
+    // the update it brings about takes the pass's turn.
+    chain.setBalance(ID, alice.address, 2n);
+    const transfer = t.a.issuer.onTransfer(ID, bob.address, alice.address);
+    await eventually(() => t.gate.held === 1);
+    // Alice sells both now, and B's holdings check takes her pass dark.
+    chain.setBalance(ID, alice.address, 0n);
+    const checked = await t.b.issuer.checkHoldings(ID, { accounts: [alice.address] });
+    expect(checked.dark).toHaveLength(1);
+    t.gate.release();
+    await transfer;
+    await settle();
+    const toS1 = t.pushes.filter((p) => p.serial === s1);
+    const dark = toS1.findIndex((p) => p.by === "B" && p.shows === "dark");
+    expect(dark).toBeGreaterThanOrEqual(0);
+    expect(toS1.slice(dark).map((p) => p.shows)).not.toContain("live");
+    expect((await t.base.passes.get(key))!.dark).toBe(true);
   });
 
   it("a sale that another instance rotates for while an update writes its digest, after its push: nothing live follows the voided push, and the token's next signal leaves the record on a card issued to nobody", async () => {
