@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased, to go out as 0.6.0 of every package and contracts 0.5.0: a rate per pass
+## 0.6.0 (every package to 0.6.0, contracts to 0.5.0): a rate per pass
 
 ERC-8426 asks a Pass Issuer to keep the renders and pushes for each pass within a rate it documents, to coalesce signals that arrive faster, never to hold back the update that supersedes, retires or takes dark a pass, and not to push to a pass whose content is unchanged. 0.5.3 did none of it: ten `PassUpdate` signals for one pass at one instant were ten renders and ten pushes for each provider. The issuer now keeps a rate, **on by default**. It was reproduced first (`packages/issuer/test/update-rate.test.ts`), then reviewed cold three times; every point of those reviews was reproduced by a test before it was fixed, and the tests include random schedules of signals over several instances on one slow store (`update-rate.sim.test.ts`).
 
-**Release every package together, at these numbers: `@erc8426/core`, `issuer`, `apple`, `google`, `client`, `react` and `conformance` at 0.6.0, and `@erc8426/contracts` at 0.5.0** (as 0.3.0, 0.4.0 and 0.5.0 did). No version is set in this branch. `client`, `react` and `conformance` have no change of their own and must move all the same: each depends on `@erc8426/core` by a caret range, `^0.5.0` does not take 0.6.0, and a project with the issuer at 0.6.0 and the client at 0.5.0 would install two copies of core (see 0.4.0). It is a new 0.x.0 and not a patch because the issuer changes what it does with no code change, so a `^0.5` range must not pick it up by itself. `@erc8426/contracts` carries new bytecode for one example.
+**Every package moves together: `@erc8426/core`, `issuer`, `apple`, `google`, `client`, `react` and `conformance` to 0.6.0, and `@erc8426/contracts` to 0.5.0** (as 0.3.0, 0.4.0 and 0.5.0 did). `client`, `react` and `conformance` have no change of their own and move all the same: each depends on `@erc8426/core` by a caret range, `^0.5.0` does not take 0.6.0, and a project with the issuer at 0.6.0 and the client at 0.5.0 would install two copies of core (see 0.4.0). It is a new 0.x.0 and not a patch because the issuer changes what it does with no code change, so a `^0.5` range must not pick it up by itself. `@erc8426/contracts` carries new bytecode for one example.
 
 **Upgrade every `@erc8426` package together.** An issuer at this version beside `@erc8426/apple` or `@erc8426/google` at 0.5.0 runs, and safely (see the provider bullet below), but pushes every update and installs two copies of core.
+
+**Before you upgrade**
+
+- The rate is on by default: a pass is rendered for a signal at most once per 10 seconds, and content it was already pushed is left unpushed where the providers allow it (both below). `updateRate: false` keeps what 0.5.3 did.
+- A host with no long-running process (Vercel, Workers, any host that stops a function with its response) needs a cron that calls `await issuer.sendOwed()`, once a minute. Without it an update the rate put off waits for that pass's next signal.
+- A long-running host calls `await issuer.sendOwed()` once at start, and every few minutes where more than one instance shares the store.
+- Code that implements or mocks `Issuer`, `ResolvedIssuerConfig`, `AppleFormatProvider` or `GoogleFormatProvider` does not compile until it adds their new required members (listed below).
+- A project on pnpm with a minimum release age (`minimumReleaseAge`) refuses a package younger than it, and a frozen install fails. On the first day, list the `@erc8426` packages it installs in `minimumReleaseAgeExclude`.
 
 **What changes with no code change**
 
