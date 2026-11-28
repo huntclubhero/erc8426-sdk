@@ -100,6 +100,9 @@ export interface GoogleFormatProviderOptions {
 
 export interface GoogleFormatProvider extends PassFormatProvider {
   readonly format: typeof FORMAT_GOOGLE;
+  /// `notifyUpdate` rejects when the object did not land, or its message
+  ///  did not and a later try can send it.
+  readonly confirmsPush: true;
   /// The owner-requested reset, for integrators without the issuer. Every
   ///  saved copy of the serial's current object, a leaked one included, is
   ///  expired and loses its links, and the record is forgotten so the next
@@ -297,6 +300,7 @@ export function googleFormatProvider(opts: GoogleFormatProviderOptions): GoogleF
 
   return {
     format: FORMAT_GOOGLE,
+    confirmsPush: true,
     store,
 
     async acquisitionUrl(ctx: PassContext): Promise<string> {

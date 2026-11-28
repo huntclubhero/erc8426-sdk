@@ -61,9 +61,18 @@ export interface AppleFormatProviderOptions {
   expireSuperseded?: boolean;
   /// Called with push outcomes. A push failure never fails `passFile`,
   ///  `acquisitionUrl` or `rotate`. `notifyUpdate` rejects, after this was
-  ///  called, when the push did not land where a later one still can.
+  ///  called, when the push did not land where a later one can.
   onPush?(serial: string, outcomes: PushOutcome[] | Error): void;
 }
+
+/// The APNs answers that are final for one device. Apple: "Most
+///  notifications with the status code 4XX can be retried after you fix the
+///  error noted in the reason field. Don't retry notification responses with
+///  the error code BadDeviceToken, DeviceTokenNotForTopic, Forbidden,
+///  ExpiredToken, Unregistered, or PayloadTooLarge." (Handling notification
+///  responses from APNs.) Every other failure is one a later push can get
+///  past, some of them only once the operator has put the provider right.
+export const APNS_NOT_SENT_AGAIN: ReadonlySet<string> = new Set(["BadDeviceToken", "DeviceTokenNotForTopic", "Forbidden", "ExpiredToken", "Unregistered", "PayloadTooLarge"]);
 
 /// Implements both delivery shapes. With @erc8426/issuer the issuer calls
 ///  passFile and hosts the download itself, and only `webService` needs
@@ -76,11 +85,17 @@ export interface AppleFormatProvider extends PassFormatProvider, PassFileProvide
   ///  holder their superseded pass).
   passFile(ctx: PassContext): Promise<PassFile>;
   /// Store the content and push the serial's devices. The content is stored
-  ///  whatever the push does. Rejects when APNs could not be reached or a
-  ///  device's notification can still be delivered by a later push (see
-  ///  `PushOutcome.retryable`), so that a caller which remembers what it
-  ///  pushed does not count a push that did not land.
+  ///  whatever the push does. Rejects when APNs could not be reached, or
+  ///  when a device's notification did not land and a later push can land:
+  ///  no answer, a 429 or a 5xx, and every refusal that is put right on the
+  ///  provider's side (a provider token APNs does not accept, a certificate,
+  ///  a topic). It resolves on the answers Apple says not to send again,
+  ///  which speak of one device and not of the provider (see
+  ///  `APNS_NOT_SENT_AGAIN`). So a caller that remembers what it pushed
+  ///  (`confirmsPush`) does not count a push that did not land, and sends
+  ///  it again.
   notifyUpdate(ctx: PassContext): Promise<void>;
+  readonly confirmsPush: true;
   /// Routes both the download capability and the PassKit web service.
   handle(request: Request): Promise<Response>;
   /// Only the download route (`<basePath>/passes/<serial>/<capability>.pkpass`).
@@ -218,16 +233,18 @@ export function appleFormatProvider(opts: AppleFormatProviderOptions): AppleForm
 
   /// Push the serial's registered devices and hand the outcomes to `onPush`.
   ///  Never throws. Returns the error when the push did not land where a
-  ///  later one still can: APNs could not be reached, or a device got no
-  ///  answer, a 429, a 5xx or a stale provider token (`retryable`). An
-  ///  answer a resend cannot change (an unregistered device, a bad token)
-  ///  is not one: nobody is left waiting for that notification.
+  ///  later one can: APNs could not be reached, or a device's notification
+  ///  was not taken for a reason that is not about that one device (no
+  ///  answer, a 429, a 5xx, and every refusal the operator can put right,
+  ///  such as a provider token APNs does not accept). An answer Apple says
+  ///  not to send again is not one: nobody is left waiting for that
+  ///  notification.
   async function push(serial: string): Promise<Error | undefined> {
     if (!opts.apns) return undefined;
     try {
       const outcomes = await opts.apns.pushPassUpdate(serial);
       opts.onPush?.(serial, outcomes);
-      const missed = outcomes.filter((o) => !o.ok && o.retryable);
+      const missed = outcomes.filter((o) => !o.ok && o.status !== 410 && !(o.reason !== undefined && APNS_NOT_SENT_AGAIN.has(o.reason)));
       if (missed.length === 0) return undefined;
       return new Error(`APNs push for serial ${serial} did not reach ${missed.length} of ${outcomes.length} device(s): ${missed[0]!.reason ?? missed[0]!.status ?? "no answer"}`);
     } catch (err) {
@@ -312,6 +329,7 @@ export function appleFormatProvider(opts: AppleFormatProviderOptions): AppleForm
 
   return {
     format: FORMAT_APPLE,
+    confirmsPush: true,
     store,
     webServiceURL,
     downloadUrl,
@@ -341,7 +359,8 @@ export function appleFormatProvider(opts: AppleFormatProviderOptions): AppleForm
     // The record holds the new content either way, so a device that fetches
     // gets it. The rejection is for the caller that keeps track of what it
     // pushed (the issuer does not push unchanged content): a notification
-    // that did not land must not be remembered as one that did.
+    // that did not land must not be remembered as one that did, and is sent
+    // again.
     async notifyUpdate(ctx: PassContext): Promise<void> {
       await sync(ctx, true);
       const missed = await push(ctx.content.serial);

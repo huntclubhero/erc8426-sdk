@@ -6,6 +6,7 @@ import { FEATURED_ACTION_TYPES, PKPASS_MEDIA_TYPE, isPassFileProvider, type Pass
 import {
   MemoryApplePassStore,
   applePassKitWebService,
+  APNS_NOT_SENT_AGAIN,
   appleFormatProvider,
   supersededContent,
   buildPkpass,
@@ -1364,16 +1365,46 @@ describe("appleFormatProvider", () => {
     await expect(update("14")).rejects.toThrow(/did not reach 1 of 2 device\(s\): no answer/);
     expect(reported).toHaveLength(2);
 
-    // A device that is gone, or an answer a resend cannot change: nobody is left waiting.
-    answer = async () => [
-      { token: "a", ok: true, status: 200 },
-      { token: "b", ok: false, status: 410, reason: "Unregistered", retryable: false },
-    ];
-    await update("15");
+    // A refusal for the provider's own configuration, which the client marks
+    // as not worth sending again as it stands: the operator puts the key
+    // right, and then a later push lands. The caller must not count this one.
+    for (const [status, reason] of [
+      [403, "InvalidProviderToken"],
+      [403, "BadCertificate"],
+      [400, "TopicDisallowed"],
+      [400, "BadTopic"],
+      [413, undefined],
+    ] as const) {
+      answer = async () => [
+        { token: "a", ok: true, status: 200 },
+        { token: "b", ok: false, status, ...(reason ? { reason } : {}), retryable: false },
+      ];
+      await expect(update("15"), `${status} ${reason}`).rejects.toThrow(/did not reach 1 of 2 device\(s\)/);
+    }
+
+    // The answers Apple says not to send again speak of one device: nobody is left waiting for that notification.
+    expect([...APNS_NOT_SENT_AGAIN].sort()).toEqual(["BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken", "Forbidden", "PayloadTooLarge", "Unregistered"]);
+    for (const [status, reason] of [
+      [410, "Unregistered"],
+      [410, "ExpiredToken"],
+      [410, undefined],
+      [400, "BadDeviceToken"],
+      [400, "DeviceTokenNotForTopic"],
+      [403, "Forbidden"],
+      [413, "PayloadTooLarge"],
+    ] as const) {
+      answer = async () => [
+        { token: "a", ok: true, status: 200 },
+        { token: "b", ok: false, status, ...(reason ? { reason } : {}), retryable: false },
+      ];
+      await expect(update("16"), `${status} ${reason}`).resolves.toBeUndefined();
+    }
     // And with nothing registered, or no APNs client at all, there is nobody to tell.
     answer = async () => [];
-    await update("16");
+    await update("17");
     await provider(undefined, { apns: undefined }).p.notifyUpdate(ctx(OWNER_A));
+    // Which is what lets a caller take a push that resolved for delivered.
+    expect(p.confirmsPush).toBe(true);
   });
 
   it("a push that fails after a rotation never fails the request that rotated", async () => {

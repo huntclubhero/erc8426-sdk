@@ -184,15 +184,24 @@ export interface PassContext {
   content: PassContent;
 }
 
-/// What `notifyUpdate` and `pushInputs` mean, for either kind of provider.
+/// What `notifyUpdate`, `confirmsPush` and `pushInputs` mean, for either
+///  kind of provider.
 export interface PassPushProvider {
   /// Push updated content to installed passes where the platform supports
-  ///  it. Resolve only when the platform took the update: an issuer that
-  ///  does not push unchanged content remembers what it pushed, so a push
-  ///  that did not land has to reject (a refused write, a notification
-  ///  that a later try could still deliver), or the pass is left on older
-  ///  content with nothing sent again.
+  ///  it.
   notifyUpdate?(ctx: PassContext): Promise<void>;
+  /// Set to `true`, and only then, by a provider whose `notifyUpdate`
+  ///  resolves when the platform took the update and REJECTS when it did
+  ///  not: a refused write, a platform that could not be reached, a
+  ///  notification that a later try could still deliver. An issuer that
+  ///  does not push unchanged content remembers what it pushed, and it can
+  ///  only do that for a provider that tells it of a push that did not
+  ///  land. Without this the issuer takes nothing for pushed: it pushes on
+  ///  every update, changed or not, which is what a provider written
+  ///  before this member existed (one whose push "never fails the caller")
+  ///  needs to stay correct. A rejection also tells the issuer to send the
+  ///  update again later.
+  readonly confirmsPush?: boolean;
   /// OPTIONAL. Whatever decides what `notifyUpdate` would send for this
   ///  pass beside `ctx.content`: a template or class version, a language,
   ///  the message it would attach. An issuer that does not push unchanged

@@ -448,6 +448,22 @@ describe("googleFormatProvider", () => {
     expect(g.messages.at(-1)!.body.message).toMatchObject({ header: "Updated", body: "Balance moved", messageType: "TEXT" });
   });
 
+  it("notifyUpdate rejects when the object did not land, and sets no message for it: a caller that remembers what it pushed sends the update again", async () => {
+    const { g, p, errors } = setup({ messageFor: () => ({ header: "Updated", body: "Balance moved" }) });
+    // The class exists; the write of this serial's object fails.
+    await p.acquisitionUrl(ctx(OWNER_A, content({ serial: "warm" })));
+    const before = g.messages.length;
+    g.failNext();
+    await expect(p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Changed" })))).rejects.toThrow(/could not be updated/);
+    expect(g.messages.length).toBe(before);
+    expect(errors.some((e) => e.startsWith("upsert object"))).toBe(true);
+    // The next try lands, object and message.
+    await p.notifyUpdate!(ctx(OWNER_A, content({ headline: "Changed" })));
+    expect(g.messages.length).toBe(before + 1);
+    // Which is what lets a caller take a push that resolved for delivered.
+    expect(p.confirmsPush).toBe(true);
+  });
+
   it("a message with notify: true is sent as TEXT_AND_NOTIFY (the only kind that raises an Android notification)", async () => {
     const { g, p } = setup({ messageFor: () => ({ header: "Last chance", body: "Your pass lapses in 2h.", notify: true }) });
     const first = await verifySaveJwt(await p.acquisitionUrl(ctx(OWNER_A)));
