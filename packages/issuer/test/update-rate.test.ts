@@ -405,6 +405,47 @@ describe("the rate per pass: unchanged content", () => {
     expect(JSON.stringify(record)).not.toContain("STATE");
   });
 
+  it("forgets what it pushed when a manifest hands out other content, so the next update is pushed", async () => {
+    const h = harness();
+    const alice = newSigner();
+    await issuePassTo(h, alice);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a"]);
+    const digest = (await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest;
+    // The holder adds the pass again while it shows what was pushed: nothing is forgotten.
+    expect((await claim(h, alice)).res.status).toBe(200);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBe(digest);
+    // The state moves and its signal never arrives. The holder adds the pass
+    // again: the manifest's render is "b", and the provider holds that now.
+    h.shown.state = "b";
+    expect((await claim(h, alice)).res.status).toBe(200);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
+    // Back to "a", with a signal this time: "a" is the last content pushed,
+    // and it is not what the pass shows.
+    await pass(h, INTERVAL_MS);
+    h.shown.state = "a";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "a"]);
+  });
+
+  it("forgets what it pushed when a pass file hands out other content", async () => {
+    const h = harness();
+    const alice = newSigner();
+    await issuePassTo(h, alice);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    const { body } = await claim(h, alice);
+    const file = new URL(body.formats.apple as string).pathname;
+    expect((await h.get(file)).status).toBe(200);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toMatch(/^[0-9a-f]{64}$/);
+    h.shown.state = "b";
+    expect((await h.get(file)).status).toBe(200);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeUndefined();
+    await pass(h, INTERVAL_MS);
+    h.shown.state = "a";
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(h.notified).map(stateOf)).toEqual(["a", "a"]);
+  });
+
   it("pushes content it cannot take a digest of, as every update was pushed before", async () => {
     const h = buildHarness({
       render: (ctx) => ({

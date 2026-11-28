@@ -129,7 +129,9 @@ export interface PassRecord {
   ///  an update, when every provider took it. Content with the same digest
   ///  is not pushed again. A digest and never the content: the content
   ///  carries the pass's capability links, and a read of the store alone
-  ///  yields none. Removed when `renderedAt` is.
+  ///  yields none. Removed when `renderedAt` is, and when a manifest or a
+  ///  pass file hands out content with another digest: a copy then shows
+  ///  something this does not name.
   pushedDigest?: string;
 }
 

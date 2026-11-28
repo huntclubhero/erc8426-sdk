@@ -290,6 +290,9 @@ export interface IssuerInternals {
   /// The account passes were last issued to, or null.
   holderOf(tokenId: string, account?: Address): Promise<Address | null>;
   buildManifest(record: PassRecord, owner: Address): Promise<PassManifest>;
+  /// Render the pass for a request that hands the content out (a pass
+  ///  file). What a live render hands out is compared with what the pass
+  ///  was last pushed (see renderForRequest).
   renderContent(record: PassRecord, owner: Address, superseded: SupersededReason | false): Promise<PassContent>;
   resolveLink(linkToken: string, kind: LinkBinding["kind"]): Promise<{ binding: LinkBinding; record: PassRecord } | null>;
   /// For a resolved action link whose action has a `subject`: whether the
@@ -898,6 +901,26 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         await stores.passes.put(stored);
       });
     });
+  }
+
+  // Render a pass for a request: the manifest, or a pass file. That content
+  // reaches a copy with no push (and every copy, where the provider keeps
+  // one object for them all). Where it is not the content the pass was last
+  // pushed, a signal was missed or the content moves with time, and the
+  // digest no longer says what every copy shows: it is forgotten, so the
+  // pass's next update is pushed whatever it renders.
+  async function renderForRequest(record: PassRecord, owner: Address): Promise<PassContent> {
+    const content = await renderContent(record, owner, false);
+    if (!config.updateRate) return content;
+    const key = passRecordKey(record);
+    const digest = await contentDigest(content).catch(() => undefined);
+    await inTurn(key, async () => {
+      const stored = await stores.passes.get(key);
+      if (!stored || stored.serial !== record.serial || stored.pushedDigest === undefined || stored.pushedDigest === digest) return;
+      delete stored.pushedDigest;
+      await stores.passes.put(stored);
+    });
+    return content;
   }
 
   // The updates this process owes: for each pass, one render at the end of
@@ -1758,7 +1781,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     },
 
     async buildManifest(record, owner) {
-      const content = await renderContent(record, owner, false);
+      const content = await renderForRequest(record, owner);
       const ctx: PassContext = { token: token(record.tokenId), owner, content };
       const entries = await Promise.all(
         providers.map(
@@ -1768,7 +1791,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       return createManifest(Object.fromEntries(entries) as PassManifest["formats"], record.updatedAt, manifestIssuer ? { issuer: manifestIssuer } : {});
     },
 
-    renderContent,
+    renderContent: (record, owner, superseded) => (superseded ? renderContent(record, owner, superseded) : renderForRequest(record, owner)),
 
     // A link resolves only while the pass record still lists it as current:
     // rotation rewrites the record first, so a rotated link is dead even if
