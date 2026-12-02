@@ -130,9 +130,12 @@ describe("StoredValueCard", () => {
   }, 60_000);
 
   it("refuses a malformed amount before touching the chain", async () => {
-    const block = await chain.publicClient.getBlockNumber();
+    // Both reads go to the node: viem keeps a block number for its polling
+    // interval (50 ms here), and a first read answered from that memory can
+    // predate the block the test before this one mined.
+    const block = await chain.publicClient.getBlockNumber({ cacheTime: 0 });
     expect((await charge(0n)).status).toBe(400);
-    expect(await chain.publicClient.getBlockNumber()).toBe(block);
+    expect(await chain.publicClient.getBlockNumber({ cacheTime: 0 })).toBe(block);
   });
 
   it("withdraw is owner only: the operator and a stranger revert, the owner succeeds", async () => {
