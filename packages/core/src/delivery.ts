@@ -184,17 +184,42 @@ export interface PassContext {
   content: PassContent;
 }
 
+/// What `notifyUpdate`, `confirmsPush` and `pushInputs` mean, for either
+///  kind of provider.
+export interface PassPushProvider {
+  /// Push updated content to installed passes where the platform supports
+  ///  it.
+  notifyUpdate?(ctx: PassContext): Promise<void>;
+  /// Set to `true`, and only then, by a provider whose `notifyUpdate`
+  ///  resolves when the platform took the update and REJECTS when it did
+  ///  not: a refused write, a platform that could not be reached, a
+  ///  notification that a later try could still deliver. An issuer that
+  ///  does not push unchanged content remembers what it pushed, and it can
+  ///  only do that for a provider that tells it of a push that did not
+  ///  land. Without this the issuer takes nothing for pushed: it pushes on
+  ///  every update, changed or not, which is what a provider written
+  ///  before this member existed (one whose push "never fails the caller")
+  ///  needs to stay correct. A rejection also tells the issuer to send the
+  ///  update again later.
+  readonly confirmsPush?: boolean;
+  /// OPTIONAL. Whatever decides what `notifyUpdate` would send for this
+  ///  pass beside `ctx.content`: a template or class version, a language,
+  ///  the message it would attach. An issuer that does not push unchanged
+  ///  content counts this with the content, so a change here is pushed too.
+  ///  Return something JSON can carry; `Uint8Array` values are compared by
+  ///  their bytes.
+  pushInputs?(ctx: PassContext): unknown | Promise<unknown>;
+}
+
 /// One wallet platform. The issuer calls every provider when it builds a
 ///  manifest, and calls `notifyUpdate` when a token's pass content changed
 ///  (for example on a PassUpdate event).
-export interface PassFormatProvider {
+export interface PassFormatProvider extends PassPushProvider {
   /// The manifest format key, for example "apple" or "google".
   readonly format: string;
   /// Return the acquisition URL for this platform. MAY be short-lived (a
   ///  Save to Google Wallet JWT) or a capability URL the provider serves.
   acquisitionUrl(ctx: PassContext): Promise<string>;
-  /// Push updated content to installed passes where the platform supports it.
-  notifyUpdate?(ctx: PassContext): Promise<void>;
 }
 
 /// A pass file the issuer serves itself.
@@ -207,10 +232,9 @@ export interface PassFile {
 /// A platform whose pass is a file (Apple's .pkpass). The issuer hosts the
 ///  download at a rotating capability URL it owns, so the provider never has
 ///  to host or rotate download links: rotation stays in one place.
-export interface PassFileProvider {
+export interface PassFileProvider extends PassPushProvider {
   readonly format: string;
   passFile(ctx: PassContext): Promise<PassFile>;
-  notifyUpdate?(ctx: PassContext): Promise<void>;
 }
 
 /// Either kind of delivery provider.

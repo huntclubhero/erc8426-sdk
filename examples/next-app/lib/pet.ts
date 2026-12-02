@@ -40,6 +40,11 @@ export function relativeTime(unixSeconds: number, now: number = Date.now() / 100
   return diff >= 0 ? `in ${label}` : `${label} ago`;
 }
 
+/// "2026-12-01 00:18 UTC": a moment as text that does not move with the clock.
+export function utcMinute(unixSeconds: number): string {
+  return `${new Date(unixSeconds * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
 export function mood(state: Pick<PetState, "alive" | "hunger" | "thirst" | "boredom">): string {
   if (!state.alive) return "Lapsed";
   const worst = Math.max(state.hunger, state.thirst, state.boredom);

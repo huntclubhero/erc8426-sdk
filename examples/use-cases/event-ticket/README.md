@@ -15,7 +15,7 @@ Status (Upcoming, Checked in, Keepsake), the show, doors time, admission, and th
 | Action | Path | Why it is safe |
 | - | - | - |
 | Check in (door scans the barcode) | **Capability link**, executed by the door account (DOOR_ROLE) | It is bounded by construction: once per ticket, and only before the show ends. It cannot transfer, burn or approve the ticket. |
-| End the show | **Anyone's transaction** after the end time | It changes no ticket state (the keepsake phase is already implied by time). It only emits the freshness signal, once. |
+| End the show | **Issuer transaction** (ISSUER_ROLE) after the end time | It changes no ticket state (the keepsake phase is already implied by time). It only emits the freshness signal, once. It is not anyone's to send: the `BatchPassUpdate` names every ticket of the show and costs the issuer a render for each, and ERC-8426 asks that an account without standing in a token cannot cause a signal that names it for the fee of a transaction. A ticket holder has standing in one ticket only. |
 | Rotate the barcode | **Signed** (`rotatePassLinks`) | For a ticket whose photo leaked before the show. |
 | Resell | **Owner transaction** | The indexer sees the transfer and rotates; the seller's barcode returns 404. |
 

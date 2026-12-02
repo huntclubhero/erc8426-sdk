@@ -36,8 +36,10 @@ export function upstashKv(redis: Redis): KeyValueStore {
     },
     getDel: (k) => redis.getdel<string>(k),
     del: async (k) => void (await redis.del(k)),
-    // Atomic set operations, which keep the ERC-1155 issuer's list of
-    // issued accounts exact when several instances write it at once.
+    // Atomic set operations. The issuer's rate per pass keeps what a pass
+    // is owed in sets (without them it keeps no rate), and they keep the
+    // ERC-1155 issuer's list of issued accounts exact when several
+    // instances write it at once.
     setAdd: async (k, member) => void (await redis.sadd(k, member)),
     setRemove: async (k, member) => void (await redis.srem(k, member)),
     setMembers: async (k) => (await redis.smembers(k)).map(String),

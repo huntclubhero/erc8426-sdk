@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { IssuerConfigError, type ActionContext, type CreateIssuerOptions } from "@erc8426/issuer";
+import { DEFAULT_UPDATE_INTERVAL_SECONDS, IssuerConfigError, type ActionContext, type CreateIssuerOptions } from "@erc8426/issuer";
 
 import { TOKEN_ID, buildHarness, claim, newSigner, proof, signChallenge, type Harness } from "./helpers.js";
 
@@ -136,6 +136,8 @@ describe("a capability link with a subject", () => {
     expect(pushed5.serial).toBe(serial);
     const link5 = pushed5.links!.find((l) => l.key === "vote-yes")!.url;
     h.poll.open = "6";
+    // Past the pass's interval (`updateRate`), so this signal is rendered at once.
+    h.clock.advance(DEFAULT_UPDATE_INTERVAL_SECONDS * 1000);
     await h.issuer.onPassUpdate(TOKEN_ID);
     const pushed6 = h.notified.at(-1)!.ctx.content;
     expect(pushed6.serial).toBe(serial);

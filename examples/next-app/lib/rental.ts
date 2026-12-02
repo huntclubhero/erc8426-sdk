@@ -118,7 +118,7 @@ async function createRentalRuntime(rt: Runtime, rental: RentalEnv): Promise<Rent
     return v ? (String(v) as Address) : null;
   };
 
-  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, superseded, updatedAt }) => {
+  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, superseded }) => {
     const r = await read(token.tokenId);
     const guest = r.user !== null && r.user.toLowerCase() === owner.toLowerCase();
     const unlocks = await unlocksOf(token.tokenId).catch(() => 0);
@@ -149,7 +149,6 @@ async function createRentalRuntime(rt: Runtime, rental: RentalEnv): Promise<Rent
         { key: "contract", label: "Issuing contract (ERC-721 with ERC-4907)", value: rental.contract },
         { key: "chain", label: "Chain", value: String(config.chainId) },
         { key: "owner", label: "Issued to", value: owner },
-        { key: "updated", label: "Content updated", value: new Date(updatedAt * 1000).toISOString() },
         { key: "site", label: "Demo site", value: `${config.baseUrl}/rental` },
       ],
       links: superseded || !links.unlock ? [] : [{ key: "unlock", label: "Unlock front door", url: links.unlock }],

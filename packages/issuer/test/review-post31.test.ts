@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Address } from "viem";
 import type { TokenRef } from "@erc8426/core";
-import { watchTransfers, type ActionContext, type CreateIssuerOptions, type PassRecord, type WatchEventClient } from "@erc8426/issuer";
+import { DEFAULT_UPDATE_INTERVAL_SECONDS, watchTransfers, type ActionContext, type CreateIssuerOptions, type PassRecord, type WatchEventClient } from "@erc8426/issuer";
 
 import { FakeChain, TOKEN_ID, buildHarness, claim, newSigner, type Harness } from "./helpers.js";
 
@@ -582,8 +582,10 @@ describe("render is told what each link is bound to", () => {
     expect(behind.linkSubjects).toEqual({});
     expect(behind.links.feed).toBe(live.links.feed);
     // A node that knows 6 is still open while it names another as open: the
-    // link is shown, and it is named for 6.
+    // link is shown, and it is named for 6. (Past the pass's interval, so
+    // this signal is rendered at once.)
     poll.known = true;
+    h.clock.advance(DEFAULT_UPDATE_INTERVAL_SECONDS * 1000);
     await h.issuer.onPassUpdate(TOKEN_ID);
     const kept = seen.at(-1)!;
     expect(kept.links["vote-yes"]).toBe(live.links["vote-yes"]);

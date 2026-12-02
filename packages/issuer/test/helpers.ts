@@ -96,6 +96,7 @@ export function fakeProviders(notified: Notified[]): IssuerProvider[] {
   return [
     {
       format: "google",
+      confirmsPush: true,
       async acquisitionUrl(ctx: PassContext) {
         return `${GOOGLE_SAVE_URL_PREFIX}${ctx.content.serial}`;
       },
@@ -105,6 +106,7 @@ export function fakeProviders(notified: Notified[]): IssuerProvider[] {
     },
     {
       format: "apple",
+      confirmsPush: true,
       async passFile(ctx: PassContext) {
         return { body: new TextEncoder().encode(`pkpass:${ctx.content.serial}:${ctx.owner}`), contentType: PKPASS_MEDIA_TYPE, filename: "pass.pkpass" };
       },

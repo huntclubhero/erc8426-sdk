@@ -69,6 +69,8 @@ sequenceDiagram
     G->>G: syncs saved copies to devices
 ```
 
+The issuer keeps this within a rate for each pass: one render per pass per interval (10 seconds by default), signals that arrive faster answered together by one render when the interval ends, and no push of content the pass was already pushed. A pass that is put off is marked as owed its update in the store, beside its record, so the update does not depend on the process that put it off, and one instance updates a pass at a time. The update that supersedes, retires or takes dark a pass is never held back. See Rate per pass in the issuer [README](../packages/issuer/README.md).
+
 ## Gated acquisition
 
 ```mermaid

@@ -35,7 +35,7 @@ import type { Redis } from "@upstash/redis";
 import { loadConfig, type ServerConfig } from "./config";
 import { redisApplePassStore, redisFromEnv, redisGoogleObjectStore, upstashKv, withLock } from "./kv";
 import { CARE_ACTIONS, petPassAbi, type CareAction } from "./petAbi";
-import { mood, petColor, petName, relativeTime, shortHex, type PetState } from "./pet";
+import { mood, petColor, petName, shortHex, utcMinute, type PetState } from "./pet";
 import { previewProvider } from "./previewProvider";
 
 /// Everything the server holds for one configuration. Kept on globalThis so
@@ -203,7 +203,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
     },
   });
 
-  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, superseded, supersededReason, updatedAt }) => {
+  const render: Parameters<typeof createIssuer>[0]["render"] = async ({ token, owner, serial, links, superseded, supersededReason }) => {
     const state = await readPet(publicClient, config.contract, BigInt(token.tokenId));
     const name = petName(token.tokenId);
     const content: PassContent = {
@@ -233,13 +233,15 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
       // generic shows at most four secondary and auxiliary fields combined:
       // the three needs above and the lapse timer; the care count moves to
       // the back of the pass.
-      auxiliary: state ? [{ key: "lapses", label: state.alive ? "LAPSES" : "LAPSED", value: relativeTime(state.diesAt) }] : [],
+      // A time, not "in 3 hours": the issuer does not push content that is
+      // unchanged, and a render that shows the clock (or `updatedAt`) is
+      // never unchanged.
+      auxiliary: state ? [{ key: "lapses", label: state.alive ? "LAPSES" : "LAPSED", value: utcMinute(state.diesAt) }] : [],
       back: [
         ...(state ? [{ key: "cares", label: "Cares", value: String(state.cares) }] : []),
         { key: "contract", label: "Issuing contract", value: config.contract },
         { key: "chain", label: "Chain", value: String(config.chainId) },
         { key: "owner", label: "Issued to", value: shortHex(owner) },
-        { key: "updated", label: "Content updated", value: new Date(updatedAt * 1000).toISOString() },
         {
           key: "about",
           label: "About this pass",
@@ -294,6 +296,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
   if (config.watchers) {
     watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 });
     watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 });
+    owedAtStart(issuer);
   }
 
   // Serverless catch-up: the same two hooks, driven from the logs between a
@@ -343,9 +346,43 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
 /// On serverless hosts (no watchers), catch up with the chain after the
 /// response is sent, so transfers made outside this app still rotate links
 /// and push passes without a cron.
+///
+/// The issuer updates a pass at most once per interval and puts a faster
+/// signal off to the end of it. The update is marked as owed in the store,
+/// beside the pass record, so it is never lost with the function, and two
+/// things here make it: `owedAfter` (every request) makes the ones that
+/// fell due, whichever instance left them, and then stays for the ones
+/// this function put off itself, at most one interval, so a second care
+/// inside ten seconds reaches the pass ten seconds on and not at the next
+/// request.
 export function syncAfter(rt: Runtime): void {
   if (rt.config.watchers) return;
-  after(() => rt.sync().then(() => undefined, (e: Error) => console.warn(`[sync] ${e.message}`)));
+  after(() =>
+    rt
+      .sync()
+      .then(() => undefined, (e: Error) => console.warn(`[sync] ${e.message}`))
+      .then(() => owedAfter(rt.issuer)),
+  );
+}
+
+/// Make the owed updates that are due, then wait for the ones this process
+/// has a timer for. Never throws: it runs after the response.
+export async function owedAfter(issuer: Issuer): Promise<void> {
+  await issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
+  await issuer.updatesSettled();
+}
+
+/// On a long-running host (watchers on) the issuer's own timers make the
+/// updates it puts off, and try again where a call on the store failed.
+/// What another process left owed (the one before this one, stopped inside
+/// a pass's ten seconds or in the middle of an update; another instance on
+/// the same Redis that stopped) is made here: once when the issuer starts,
+/// and every five minutes after. The interval does not keep the process
+/// alive.
+export function owedAtStart(issuer: Issuer): void {
+  const sweep = () => void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
+  sweep();
+  setInterval(sweep, 5 * 60_000).unref?.();
 }
 
 export function json(body: unknown, init: ResponseInit = {}): Response {

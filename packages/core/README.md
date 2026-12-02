@@ -16,7 +16,7 @@ npm install @erc8426/core viem
 | Manifest | `createManifest`, `parseManifest` (shape checks with typed issues), `manifestPlatforms`, `readMetadataMirror`; the OPTIONAL `issuer` member and the issuer identity commitment: `PassIssuerIdentity`, `parsePassIssuer`, `parsePassIssuerJson`, `diffPassIssuer` |
 | Challenge and proof | `buildChallenge`, `parseChallenge`, `generateNonce`, `proofHeaders`, `readProofHeaders` |
 | Errors | `WalletPassError`, `WALLET_PASS_ERROR_CODES`, `statusForError`, `isProofRequiredBody` |
-| Delivery types | `PassContent`, `PassContext`, `PassFormatProvider`, `PassFileProvider`, `isPassFileProvider` |
+| Delivery types | `PassContent`, `PassContext`, `PassFormatProvider`, `PassFileProvider`, `PassPushProvider` (`notifyUpdate`; `confirmsPush`, set by a provider whose `notifyUpdate` rejects when a push did not land; and the optional `pushInputs`), `isPassFileProvider` |
 
 ```ts
 import { assetId, parseManifest, WALLET_PASS_INTERFACE_ID } from "@erc8426/core";

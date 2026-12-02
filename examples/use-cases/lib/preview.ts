@@ -17,6 +17,10 @@ export function previewProvider(onPush?: (tokenId: string, content: PassContent)
   const pushes: Array<{ tokenId: string; content: PassContent }> = [];
   return {
     format: "preview",
+    // A push here is an entry in the list below: it has landed when
+    // `notifyUpdate` resolves, and where it does not, `notifyUpdate` throws.
+    // Saying so lets the issuer leave unchanged content unpushed.
+    confirmsPush: true,
     pushes,
     async passFile(ctx: PassContext) {
       return { body: JSON.stringify(ctx.content), contentType: "application/json", filename: "pass.json" };

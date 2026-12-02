@@ -199,9 +199,68 @@ await issuer.onPassUpdate(fromTokenId, toTokenId); // inclusive range
 
 Pass the log's block where you have it. A log from the block the current pass is dated with, or an earlier one, is then set aside: a seller who bought back and claimed again does not lose the new pass to the log of the first sale, delivered late. Without the block every log acts.
 
+`onPassUpdate` renders and pushes within the rate per pass (next section): a pass it puts off is marked as owed an update, in the store beside its record, before the call returns. On a host with no long-running process, call `issuer.sendOwed()` from a cron.
+
 A lagging watcher degrades hygiene, never authorization: the fresh read refuses the previous owner's links until rotation catches up.
 
-Burns. A burn emits both `Transfer` to the zero address and `PassUpdate`, so either hook may see it first. `onTransfer(id, from, zeroAddress)` treats it as a burn, and `onPassUpdate` takes a fresh `ownerOf` read before rendering and treats a token with no owner the same way. Either way the holder's installed passes are pushed as voided and every link and download is retired, and `render` is never called for the dead token (it would read a token that no longer exists). Pass `renderBurned` to choose what the voided card says. `onPassUpdate` also rotates when the read finds the token held by someone the pass was not issued to (a transfer no watcher has seen), so it never pushes a new owner's state to the previous holder's pass. Only a nonexistent-token revert or a zero owner counts as burned; any other revert is a failed read. A read that cannot be taken is reported through `onError` and `onPassUpdate` throws `IssuerError` `read_failed` after processing the rest of the range; nothing is rendered for that token.
+Burns. A burn emits both `Transfer` to the zero address and `PassUpdate`, so either hook may see it first. `onTransfer(id, from, zeroAddress)` treats it as a burn, and `onPassUpdate` takes a fresh `ownerOf` read before rendering and treats a token with no owner the same way. Either way the holder's installed passes are pushed as voided and every link and download is retired, and `render` is never called for the dead token (it would read a token that no longer exists). Pass `renderBurned` to choose what the voided card says. `onPassUpdate` also rotates when the read finds the token held by someone the pass was not issued to (a transfer no watcher has seen), so it never pushes a new owner's state to the previous holder's pass. Only a nonexistent-token revert or a zero owner counts as burned; any other revert is a failed read. A read that cannot be taken is reported through `onError` and `onPassUpdate` throws `IssuerError` `read_failed` after processing the rest of the range; nothing is rendered for that token then, and with the rate on (next section) the update is tried again later.
+
+## Rate per pass
+
+A signal says a pass may have changed: a `PassUpdate` or `BatchPassUpdate` that names its token, an action's `notifyUpdate`, or, under the ERC-1155 binding, a transfer that changed its account's balance. Each one costs the issuer a render and a push for every pass it concerns, and the contract decides who can cause one. So the issuer keeps the renders and pushes of each pass within a rate, as the spec asks (Pass Issuer requirements), and this is the rate it documents:
+
+- **One update per pass per `updateRate.intervalSeconds`, default 10** (whole seconds, a day at most). The first signal is rendered at once. A signal that arrives less than the interval after the pass's last render is put off: every signal that arrives inside the interval is answered by one render when it ends, and that render reads the state as it is then, so the newest state always reaches the pass. Ten signals for one pass in one block cost two renders, not ten.
+- **An update that is put off is written down, beside the record.** Before the signal's caller is answered, the pass is marked as owed an update in the store's owed ledger (`PassStore.owe`), and the mark stays until an update that took the pass's turn after the mark was made has completed. A timer in the process that took the signal makes the update when the interval ends. If that process is gone by then (a function that was stopped, a restart, a deploy), nothing is lost: the pass's next signal makes the update, and so does `issuer.sendOwed()` on any instance (see Hosts below). The mark is not a member of the pass record, because two instances that each read a record, change it and write it back whole can undo one another, and a mark in the record could be taken off that way. Marks are added and removed one by one, and each is unlike every other, so no order of calls between instances loses one.
+- **One instance has a pass's turn at a time.** An update takes the turn by adding a mark of its own and then reading the pass's marks: of two instances that find a pass due in the same moment, one renders and the other stands back and looks again a moment later. So an older render is never pushed after a newer one, by one instance or by several. Every update takes the turn before its fresh read, a signal's too, so a rotation that another instance makes while the turn is taken is found by that read and not undone by a live push. An instance that stops in the middle of an update leaves its mark behind: once the longest an update can take has passed (a read, a render and a push at their limit, 95 seconds by default), that update is owed like any other. Meanwhile the others look again soon, then after half as long again as the turn has been held, so a turn nobody holds any more costs them a few reads of the ledger. How long a mark holds its pass is said by the clock of the instance that wrote it; one more than a minute ahead of the reader's clock is held to the reader's.
+- **An update that fails is tried again, and not for ever.** A render that throws or does not settle, a fresh read that cannot be taken, a push a provider did not take: the pass stays owed, and the update is tried again after one interval, then two, then four (an hour at most between tries), ten tries in all, by the process's timer or by the sweep. After the tenth it is given up and reported through `onError` (`operation: "update:gave-up"`), and the pass's next signal starts afresh. A try that a failed call on the store cut short (Redis out of reach for a moment) is reported (`operation: "update:owed"`) and has written nothing that says when to look again: the process that made it tries again by itself, after one interval, then two, then four, an hour at most between tries, for as long as it lives.
+- **No push of unchanged content.** The issuer keeps a SHA-256 digest of what it last pushed to the pass (in the pass record, and never the content, which carries the capability links) and does not push the same again. The digest names only what every provider took: a push that was refused or did not settle takes it away, so the next update is pushed whatever it renders, and the first update of a card is always pushed. It is also forgotten when a manifest or a pass file hands out other content than was last pushed. And it is believed for `updateRate.pushUnchangedAfterSeconds`, an hour by default: once the last push is that old, the pass's next update is pushed whatever it renders. That is the bound on everything the comparison can get wrong.
+- **For each pass, and never a count.** The stamp of the last render lives in the pass's own record, and what the pass is owed under its own key: per token under ERC-721, per id and account under ERC-1155, so two holders of one id do not wait on each other. Nothing is counted, so no number of signals uses anything up, and a new holder's card starts with none of the card before it.
+- **Never held back:** the update that supersedes a pass (a transfer, a new owner's claim, the owner's rotation), retires it (a burn, a lost holding) or takes it dark, and the one that brings a dark pass back. The fresh read is taken for every signal whatever the rate says, so a burn or a transfer that only a `PassUpdate` reports is acted on at once. A live render that was on its way when the pass was superseded or went dark is not pushed after. A live push that was already sent is not called back: it can land after the voided or dark push, and nothing sends the voided or dark content again, so that card can be left showing the live content.
+
+### What is compared
+
+What `render` returned, and what each provider says decides its push beside the content (`pushInputs`). The Apple provider answers with its identifiers, its fallback images and its sharing setting; the Google provider with its class, language and view options and the message `messageFor` would set now. So a new template, or a reminder that depends on nothing but the time, is a change, and it is pushed with the pass's next signal. Give a provider of your own a `pushInputs(ctx)` that returns whatever its pushes depend on beside the content.
+
+Things to know:
+
+- **A provider has to say when a push did not land.** The issuer compares only where every provider that pushes sets `confirmsPush: true`, which says that its `notifyUpdate` rejects when the platform did not take the update. `@erc8426/apple` and `@erc8426/google` set it. Beside a provider that does not (one of your own written before this member existed, or a provider package older than this issuer), nothing is taken for pushed: every update the rate lets through is pushed, changed or not, and `onWarning` says so once. That is on purpose. A provider that resolves on a push that never reached the platform would otherwise leave the pass on older content until its content next changed. To have unchanged content left unpushed with a provider of your own, make its `notifyUpdate` reject when the platform did not take the update, and set `confirmsPush: true` on it. A wrapper that spreads a provider keeps its `confirmsPush`: one that catches the rejection (`{ ...apple, notifyUpdate: (ctx) => apple.notifyUpdate(ctx).catch(log) }`) must set `confirmsPush: false` beside it, or throw again.
+- **What the two providers reject on.** `@erc8426/apple` rejects when APNs could not be reached, and when a device's notification did not land for a reason a later push can get past: no answer, a 429, a 5xx, and every refusal that is put right on your side (a provider token or a certificate APNs does not accept, a topic). It resolves on the answers Apple says not to send again, which speak of one device (`APNS_NOT_SENT_AGAIN`, the six reasons Apple lists, a device token that is gone among them). `@erc8426/google` rejects when the object did not land, or its message did not and a later try can still send it. A rejection is sent again as above, so a wrong key that is fixed within the tries heals by itself, and after them with the pass's next signal.
+- **A render that shows the clock is never unchanged.** `updatedAt` moves with every signal, and "in 3 hours" moves by itself. A pass that prints either is pushed on every signal the rate lets through. Show a time and not a countdown, and leave `updatedAt` off the pass, unless every signal should reach the device.
+- **Bytes behind a URL are not seen.** An image given as bytes is compared by its bytes (hashed, never written out). An image given as a URL is compared by its URL, so art that changes behind the same URL is taken for unchanged, for an hour at most (`pushUnchangedAfterSeconds`). Give each version of the art a URL of its own, or switch the comparison off: `updateRate: { pushUnchanged: true }` keeps the rate and pushes every render.
+- **A provider that refuses every push keeps the others busy.** While one provider rejects (a Google class Google answers 400 for), nothing is taken for pushed, so the other provider is pushed on every update the rate lets through, and every update is tried its ten times. `onError` hears each refusal: put the provider right.
+- **A Google message has an end.** The message `messageFor` returns is shown until `messageTtlSeconds` after it was set (a day by default). Unchanged content sets nothing again, so a reminder whose words do not change is set once and again when the digest is no longer believed (an hour later by default, given a signal), where 0.5.3 set it again with every signal.
+
+What pushes without change cost one deployment is in [docs/deployment-notes.md](../../docs/deployment-notes.md), item 23.
+
+### Hosts
+
+- **A long-running process** makes the updates it puts off with its own timers, and tries again by itself where a call on the store failed. What its timers cannot make is an update another process left. So call `await issuer.sendOwed()` once when it starts, for what the process before it left owed (a deploy inside a pass's ten seconds). Where more than one instance shares the store, or one can stop without another starting in its place (a scale down, a crash), call it every few minutes too: the updates a stopped instance put off are made by the next sweep, and otherwise wait for the pass's next signal.
+- **A host that stops a function with its response** (Vercel, Workers, any serverless host) cannot count on a timer. Call `issuer.sendOwed()` from a cron: it makes every owed update that is due, whichever function left it, one pass at a time with its fresh read first, from another pass each run, and resolves to `{ made, left }`. An update is then one cron period late at most. To have it out sooner, also keep the function until its own timers have run: `after(() => issuer.updatesSettled())` in Next.js 15, or `ctx.waitUntil(issuer.updatesSettled())` on Workers once the handler has answered. That waits for one try at each update the function put off: one interval at most, and a read, a render and a push at their limit. It needs the function's time limit to allow it, and is billed time where the host bills by duration. It does not wait for the tries after one that failed: those are the sweep's.
+- **A script or a test** that should not exit with an update still to make awaits `issuer.updatesSettled()`: the timer by itself does not keep a Node process alive. One that plays days of chain time in seconds usually wants `updateRate: false`.
+
+A read, a render or a push of an update that has not settled after `updateRate.timeoutSeconds` (30 by default, ten minutes at most) is given up and reported through `onError`, so that one call that never answers does not hold its pass, or the passes behind it. An update that is given up is tried again like any that failed, and a push that is given up is not taken for pushed; if it lands late all the same, the pass is pushed once more. Raise the limit where a render is slower than that (art made on demand): a render that is always given up never updates its pass. Updates that fall due together are made one at a time, as a batch's are.
+
+### What a signal costs, and more than one instance
+
+The rate bounds renders and pushes. Each signal still costs its fresh read, which is what finds a burn or a transfer at once, and in the store one read of the pass record and a write of it when the second has moved. A signal that is put off costs one mark in the ledger beside that. One that is rendered costs three more reads and two writes of the record (the stamp, and the digest where it pushed) and three calls on the ledger (its own mark, the list, the removal). The update of a signal that was put off costs its fresh read, three reads and two writes of the record, and four calls on the ledger. Under ERC-1155 the update a transfer brings about reads the account's balance once more when it is rendered: the read of the transfer came before the pass's turn. A hundred signals for one pass within one second are two hundred chain reads, a hundred reads and one write of its record, a hundred marks, and no render. That is more than 0.5.3, where a signal cost one read and one write of the record whatever it did: the calls are what keeps two instances from undoing one another, and each is small.
+
+With more than one instance it is still one rate, since the stamp lives in the pass record: a signal that reaches another instance inside the interval is put off there too, and of the instances that owe an update one makes it. There is no compare and set on a record, so a whole record written by another instance between a read and a write can put an older stamp or an older digest back. An older stamp costs a render inside the interval. An older digest costs a push of content the pass already shows, or, where the content has since gone back to exactly what that digest names, holds that one change until the digest is no longer believed. What a pass is owed is not in the record, and is not lost that way.
+
+The rate asks three things of a pass store:
+
+- **The owed ledger**: `owe`, `owedMarks`, `settleOwed` and `owed` (see `PassStore`). `memoryStores` has it, and `kvStores` has it on a key-value store with the set operations (`setAdd`, `setRemove`, `setMembers`: see the shims under Rate limiting). On a pass store without it the issuer keeps no rate at all, since it could not keep an update it put off: every signal is rendered and pushed, as 0.5.3 did, and `onWarning` says so once. For a store of your own in SQL the ledger is one table of `(pass_key, mark)` rows: `owe` inserts one, `settleOwed` deletes the marks it is given, `owedMarks` selects a pass's, and `owed` selects them all, by pass. Each must be one statement, never a list that is read and written back.
+- **The record stored whole.** A store that keeps named columns only loses `renderedAt`, `pushedDigest` and `pushedAt`: the issuer then renders and pushes for every signal, and says so once through `onWarning`.
+- **Reads that see the last write.** On an eventually consistent store (Cloudflare Workers KV) a read can return a stamp or a digest from a minute ago, and a change back to content that was pushed before can then be taken for unchanged. Workers KV has no set operations either, so `kvStores` on it has no ledger and the issuer keeps no rate there, which is the safe outcome. Put the pass records in a Durable Object or in Redis to have one.
+
+```ts
+createIssuer({ ...config, updateRate: { intervalSeconds: 60 } });            // another interval
+createIssuer({ ...config, updateRate: { pushUnchanged: true } });            // the rate, with every render pushed
+createIssuer({ ...config, updateRate: { pushUnchangedAfterSeconds: 600 } }); // unchanged content is pushed again after ten minutes
+createIssuer({ ...config, updateRate: { timeoutSeconds: 120 } });            // a render may take two minutes
+createIssuer({ ...config, updateRate: false });                              // off, as 0.5.3 and earlier
+```
+
+The rate and the comparison are two switches because they fail differently: the rate can only make an update late, and the comparison can leave one out where the change is somewhere the issuer cannot see. `false` switches both off: every signal renders and pushes.
 
 ## Stores
 
@@ -254,8 +313,15 @@ interface KeyValueStore {
   set(key: string, value: string, options?: { ttlSeconds?: number; onlyIfAbsent?: boolean }): Promise<boolean>;
   getDel(key: string): Promise<string | null>; // MUST be atomic
   del(key: string): Promise<void>;
+  // Optional, all three or none (Redis SADD, SREM, SMEMBERS). The rate per
+  // pass keeps what a pass is owed in sets: without them there is no rate.
+  setAdd?(key: string, member: string): Promise<void>;
+  setRemove?(key: string, member: string): Promise<void>;
+  setMembers?(key: string): Promise<string[]>;
 }
 ```
+
+Give the store the three set operations, as both shims below do. Without them `kvStores` has no owed ledger and the issuer keeps no rate per pass (it says so once through `onWarning`); under the ERC-1155 binding they are also what keeps the list of issued accounts right behind more than one instance.
 
 ### ioredis
 
@@ -274,6 +340,9 @@ const kv: KeyValueStore = {
   },
   getDel: (k) => redis.getdel(k), // Redis 6.2+
   del: async (k) => void (await redis.del(k)),
+  setAdd: async (k, member) => void (await redis.sadd(k, member)),
+  setRemove: async (k, member) => void (await redis.srem(k, member)),
+  setMembers: (k) => redis.smembers(k),
 };
 createIssuer({ ...config, stores: kvStores(kv, { chainId: config.chainId, contract: config.contract }) });
 ```
@@ -296,14 +365,17 @@ const kv: KeyValueStore = {
   },
   getDel: (k) => redis.getdel<string>(k),
   del: async (k) => void (await redis.del(k)),
+  setAdd: async (k, member) => void (await redis.sadd(k, member)),
+  setRemove: async (k, member) => void (await redis.srem(k, member)),
+  setMembers: (k) => redis.smembers(k),
 };
 ```
 
-Cloudflare Workers KV is eventually consistent and has no atomic read and delete, so it must not back the nonce store. Use a Durable Object or Upstash for nonces (`stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`).
+Cloudflare Workers KV is eventually consistent and has no atomic read and delete, so it must not back the nonce store. Use a Durable Object or Upstash for nonces (`stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`). Pass records on Workers KV work, with one cost: it has no set operations and its reads can be a minute old, so the issuer keeps no rate per pass there (every signal is rendered and pushed, as 0.5.3 did). Put the pass records where the nonces are to have the rate.
 
 ## API
 
-- `createIssuer(options)` returns `{ config, stores, chain, handler, route, passUri, challengeUri, issueChallenge, authorize, rotate, onTransfer, onPassUpdate, capabilityLinksFor }`.
+- `createIssuer(options)` returns `{ config, stores, chain, handler, route, passUri, challengeUri, issueChallenge, authorize, rotate, onTransfer, onPassUpdate, sendOwed, updatesSettled, capabilityLinksFor }`.
 - Providers: core's `PassDeliveryProvider`, either a `PassFormatProvider` (returns an acquisition URL) or a `PassFileProvider` (`passFile(ctx)` returns the file bytes and the issuer serves them at a rotating capability URL). `domain` must equal `baseUrl`'s host, because clients refuse to sign a challenge for any other domain.
 - `ActionError(status, code, message?)`: throw from `execute` to refuse with a chosen status (never 403).
 - `issuer.rotate(tokenId)` rotates programmatically with the same effect as the route (the caller authorizes). `authorize`, `publicClientChainReader`, `publicClientSignatureVerifier`, `eoaSignatureVerifier`, `memoryStores`, `kvStores`, `memoryKv`, `toNodeHandler`, `expressMiddleware` are exported for custom wiring.

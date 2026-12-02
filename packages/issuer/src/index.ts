@@ -8,6 +8,7 @@ export {
   type IssuedChallenge,
   type IssuerErrorContext,
   type IssuerProvider,
+  type OwedSummary,
   type PassUpdateSummary,
   type RenderContext,
 } from "./issuer.js";
@@ -15,6 +16,10 @@ export { isPassFileProvider, type PassDeliveryProvider, type PassFile, type Pass
 export {
   DEFAULT_RATE_LIMITS,
   DEFAULT_REPEAT_WINDOW_SECONDS,
+  DEFAULT_PUSH_UNCHANGED_AFTER_SECONDS,
+  DEFAULT_UPDATE_INTERVAL_SECONDS,
+  DEFAULT_UPDATE_TIMEOUT_SECONDS,
+  MAX_UPDATE_INTERVAL_SECONDS,
   IssuerConfigError,
   MAINNET_CHAIN_IDS,
   isKnownMainnet,
@@ -36,6 +41,8 @@ export {
   type ResolvedIssuerConfig,
   type ResolvedRateLimitConfig,
   type ResolvedRepeatConfig,
+  type ResolvedUpdateRateConfig,
+  type UpdateRateConfig,
 } from "./config.js";
 export {
   RepeatCoalescer,
@@ -84,6 +91,7 @@ export {
   type MemoryStoreOptions,
   type NonceRecord,
   type NonceStore,
+  type OwedPass,
   type PassRecord,
   type PassStore,
 } from "./stores.js";

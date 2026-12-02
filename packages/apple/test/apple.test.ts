@@ -6,6 +6,7 @@ import { FEATURED_ACTION_TYPES, PKPASS_MEDIA_TYPE, isPassFileProvider, type Pass
 import {
   MemoryApplePassStore,
   applePassKitWebService,
+  APNS_NOT_SENT_AGAIN,
   appleFormatProvider,
   supersededContent,
   buildPkpass,
@@ -1337,6 +1338,100 @@ describe("appleFormatProvider", () => {
     expect(after.updatedAt.getTime()).toBeGreaterThan(before);
     expect(after.content!.primary![0]!.value).toBe("13");
     expect(apns.pushed).toEqual(["s3r1al"]);
+  });
+
+  it("notifyUpdate rejects when the push did not land where a later one can, after onPush was told and the content was stored", async () => {
+    const reported: Array<PushOutcome[] | Error> = [];
+    let answer: () => Promise<PushOutcome[]> = async () => [];
+    const apns = { ...fakeApns(), pushPassUpdate: () => answer() };
+    const { p } = provider(apns, { onPush: (_serial, outcomes) => reported.push(outcomes) });
+    await p.acquisitionUrl(ctx(OWNER_A));
+    const update = (value: string) => p.notifyUpdate(ctx(OWNER_A, content({ primary: [{ key: "bal", label: "BALANCE", value }] })));
+
+    // APNs could not be reached at all.
+    answer = async () => {
+      throw new Error("APNs connect timed out after 5000ms");
+    };
+    await expect(update("13")).rejects.toThrow(/connect timed out/);
+    expect(reported.at(-1)).toBeInstanceOf(Error);
+    // A device that fetches still gets the new content.
+    expect((await p.store.getPass("s3r1al"))!.content!.primary![0]!.value).toBe("13");
+
+    // One device got no answer: a later push can still reach it.
+    answer = async () => [
+      { token: "a", ok: true, status: 200 },
+      { token: "b", ok: false, reason: "no answer", retryable: true, retryAfterSeconds: 60 },
+    ];
+    await expect(update("14")).rejects.toThrow(/did not reach 1 of 2 device\(s\): no answer/);
+    expect(reported).toHaveLength(2);
+
+    // A refusal for the provider's own configuration, which the client marks
+    // as not worth sending again as it stands: the operator puts the key
+    // right, and then a later push lands. The caller must not count this one.
+    for (const [status, reason] of [
+      [403, "InvalidProviderToken"],
+      [403, "BadCertificate"],
+      [400, "TopicDisallowed"],
+      [400, "BadTopic"],
+      [413, undefined],
+    ] as const) {
+      answer = async () => [
+        { token: "a", ok: true, status: 200 },
+        { token: "b", ok: false, status, ...(reason ? { reason } : {}), retryable: false },
+      ];
+      await expect(update("15"), `${status} ${reason}`).rejects.toThrow(/did not reach 1 of 2 device\(s\)/);
+    }
+
+    // The answers Apple says not to send again speak of one device: nobody is left waiting for that notification.
+    expect([...APNS_NOT_SENT_AGAIN].sort()).toEqual(["BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken", "Forbidden", "PayloadTooLarge", "Unregistered"]);
+    for (const [status, reason] of [
+      [410, "Unregistered"],
+      [410, "ExpiredToken"],
+      [410, undefined],
+      [400, "BadDeviceToken"],
+      [400, "DeviceTokenNotForTopic"],
+      [403, "Forbidden"],
+      [413, "PayloadTooLarge"],
+    ] as const) {
+      answer = async () => [
+        { token: "a", ok: true, status: 200 },
+        { token: "b", ok: false, status, ...(reason ? { reason } : {}), retryable: false },
+      ];
+      await expect(update("16"), `${status} ${reason}`).resolves.toBeUndefined();
+    }
+    // And with nothing registered, or no APNs client at all, there is nobody to tell.
+    answer = async () => [];
+    await update("17");
+    await provider(undefined, { apns: undefined }).p.notifyUpdate(ctx(OWNER_A));
+    // Which is what lets a caller take a push that resolved for delivered.
+    expect(p.confirmsPush).toBe(true);
+  });
+
+  it("a push that fails after a rotation never fails the request that rotated", async () => {
+    const apns = {
+      ...fakeApns(),
+      pushPassUpdate: async (): Promise<PushOutcome[]> => {
+        throw new Error("APNs unreachable");
+      },
+    };
+    const { p } = provider(apns);
+    await p.acquisitionUrl(ctx(OWNER_A));
+    await expect(p.acquisitionUrl(ctx(OWNER_B))).resolves.toMatch(/\.pkpass$/);
+    await expect(p.passFile(ctx(OWNER_A))).resolves.toMatchObject({ contentType: PKPASS_MEDIA_TYPE });
+    await expect(p.rotate("s3r1al")).resolves.toMatch(/\.pkpass$/);
+  });
+
+  it("says what shapes the pass file beside the content", () => {
+    const logo = new Uint8Array([1, 2, 3]);
+    const { p } = provider(fakeApns(), { images: { logo: { data: logo } }, sharingProhibited: true });
+    expect(p.pushInputs!(ctx(OWNER_A))).toEqual({
+      passTypeIdentifier: PASS_TYPE,
+      teamIdentifier: TEAM,
+      webServiceURL: "https://issuer.example/apple",
+      sharingProhibited: true,
+      images: { logo: { data: logo } },
+    });
+    expect(provider().p.pushInputs!(ctx(OWNER_A))).toMatchObject({ sharingProhibited: null, images: null });
   });
 
   it("implements PassFileProvider for the issuer, with no link secret needed", async () => {

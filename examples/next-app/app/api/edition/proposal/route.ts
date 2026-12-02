@@ -2,7 +2,7 @@ import { after } from "next/server";
 
 import { editionAbi, getEditionRuntime, PROPOSAL_SECONDS } from "@/lib/edition";
 import { allowSpend } from "@/lib/limits";
-import { json } from "@/lib/server";
+import { json, owedAfter } from "@/lib/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -99,7 +99,13 @@ export async function POST(request: Request): Promise<Response> {
   // after the response: every issued account is read fresh and its pass is
   // pushed, once. (Where a watcher runs, it does this from the log.)
   if (!rt.config.watchers) {
-    after(() => ed.announce(blockNumber).then(() => undefined, (e: Error) => console.warn(`[edition propose] fan-out: ${e.message}`)));
+    after(() =>
+      ed
+        .announce(blockNumber)
+        .then(() => undefined, (e: Error) => console.warn(`[edition propose] fan-out: ${e.message}`))
+        // A pass pushed less than the issuer's interval ago gets this one when the interval ends.
+        .then(() => owedAfter(ed.issuer)),
+    );
   }
   // currentProposal waits out the snapshot second, so this answers votable.
   return json({ proposal: await ed.currentProposal().catch(() => null), transactionHash: hash });
