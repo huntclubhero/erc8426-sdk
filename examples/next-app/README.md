@@ -166,7 +166,7 @@ A host is taken for long-running unless `VERCEL` is set or `CHAIN_WATCHERS=off` 
 
 ### The store
 
-Set `REDIS_URL` to any Redis (6.2 or later) or Valkey: `redis://host:6379`, or `rediss://` for TLS, with the user, the password and the database number in the URL where there are any. `lib/storeRedis.ts` speaks the Redis protocol to it with [node-redis](https://github.com/redis/node-redis) (`@redis/client`), and everything the app keeps is the same code on either store (`lib/kv.ts` is written against the few commands in `lib/store.ts`, and one list of tests, `test/storeContract.ts`, is run against both).
+Set `REDIS_URL` to any Redis (6.2 or later) or Valkey: `redis://host:6379`, or `rediss://` for TLS, with the user, the password and the database number in the URL where there are any. `lib/storeRedis.ts` speaks the Redis protocol to it with [node-redis](https://github.com/redis/node-redis) (`@redis/client`), and everything the app keeps is the same code on either store: `lib/kv.ts` is written against the few commands in `lib/store.ts`, and one list of tests, `test/storeContract.ts`, holds both clients to it (the Redis protocol client on a real server, the Upstash client on an in-memory stand in).
 
 - **One connection for the process**, opened by the first command and never by a build. A lost connection is opened again with a longer wait each time (50 ms doubling to 5 s), for as long as the process lives.
 - **Nothing hangs when the store is down.** A command waits `REDIS_TIMEOUT_MS` (default 5000) at most for a missing connection and as long again for its answer, then fails with a `StoreUnavailableError`; once the connection has been missing that long, commands fail at once until it is back. The log has one line when the store goes and one when it returns.
@@ -187,7 +187,7 @@ Each step is the function the pages and `/api/sync` call, with the lease it take
 
 `SYNC_TIMER` sets the seconds between turns (at least 5) or turns the timer `off`. The default is 65: the catch-up is leased for a minute, and a turn that came exactly a minute after the last could find its own lease not yet run out (the store counts the minute on its own clock) and do nothing until the turn after. `/api/sync` still works, for hosts that would rather drive it from a cron.
 
-The watchers poll the chain once a second for each issuer, about five requests a second in all with every demo configured. Where the RPC limits you, `CHAIN_WATCHERS=off` with `SYNC_TIMER=65` keeps the timer and drops the watchers: links then rotate and passes update within about a minute of a change made outside the app, where the watchers take a second or two. Authorization never waits for either: every request reads the chain fresh.
+The watchers poll the chain once a second each: about four requests a second with every demo configured, all day (measured on a local chain with the app idle). Where the RPC limits you, `CHAIN_WATCHERS=off` with `SYNC_TIMER=65` keeps the timer and drops the watchers, which leaves about ten requests a turn: links then rotate and passes update within about a minute of a change made outside the app, where the watchers take a second or two. Authorization never waits for either: every request reads the chain fresh.
 
 **Stopping.** On `SIGTERM` (how a container host asks a process to go) the timer starts no new turn and the watchers stop; Next.js stops taking requests, lets the ones in flight end, and exits. A turn that is cut short loses nothing: the cursor moves only after its logs were applied, and what the issuers owed is marked in the store for the next process, whose first turn makes it.
 
@@ -220,9 +220,9 @@ docker run --env-file app.env -p 3000:3000 erc8426-example
 - It builds with `NEXT_OUTPUT=standalone`, which `next.config.mjs` turns into `output: "standalone"`. Every other build is unchanged.
 - Nothing is baked in. Every setting is read from the environment when a request needs it (no `NEXT_PUBLIC_` value is compiled into the pages either), so one image runs against any chain and any address. `.dockerignore` at the repository root keeps every `.env` file out of the build, and the Dockerfile deletes any that got in.
 - It runs as the `node` user, not root, listens on `PORT` (default 3000) on every interface, and has a health check on `/livez`.
-- The image was not built while this was written (the machine had no container runtime). What was run is everything short of it: every build step of the Dockerfile in the same order on Linux, and the resulting server started as a user that is not root, on a port from `PORT`, against a real Redis, with the four smoke scripts passing against it and a `SIGTERM` ending it cleanly.
+- **The image itself has not been built yet**: the machine this was written on had no container runtime. What was run is everything short of it: every `RUN` line of the build stage, as written and in order, on Linux with Node 22, and the server that came out of it started from a copy laid out as the run stage lays it out, as a user that is not root, on a port from `PORT`, against a real Redis, with the four smoke scripts passing against it and a `SIGTERM` ending it with exit code 0. The base image, the `COPY` lines, the `HEALTHCHECK` and the ignore file are what a first `docker build` still has to prove.
 
-**From the published packages**, outside this monorepo: copy this folder, replace each `workspace:^` in `package.json` with the published version, then
+**From the published packages**, outside this monorepo: copy this folder without its `test` folder (the tests run from the repository root, with its dev dependencies, and the build would stop at them), replace each `workspace:^` in `package.json` with the published version, then
 
 ```sh
 npm install
@@ -241,7 +241,7 @@ Set on the host:
 | - | - |
 | `RPC_URL`, `CHAIN_ID`, `CONTRACT_ADDRESS`, `DEPLOY_BLOCK`, `OPERATOR_PRIVATE_KEY` | as for any deployment (the key is a secret) |
 | `NEXT_PUBLIC_BASE_URL` | the address people open, which is the proxy's if there is one (see below) |
-| `ISSUER_LINK_SECRET` | a secret of 32 bytes or more, the same on every instance; keep the one you had, or every link and installed pass is retired |
+| `ISSUER_LINK_SECRET` | a secret of 32 bytes or more, the same on every instance; keep the one you had, since a new one retires every link at once and holders re-add their passes |
 | `REDIS_URL` | the store (a secret if it holds a password) |
 | `TRUST_PROXY`, `ORIGIN_SECRET` | the proxy in front, if there is one |
 | `PORT` | if not 3000 |
