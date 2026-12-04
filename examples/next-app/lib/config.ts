@@ -30,6 +30,11 @@ export interface ServerConfig {
   /// Long-lived chain watchers. Off on serverless hosts, where /api/sync
   ///  catches up from the logs instead.
   watchers: boolean;
+  /// Seconds between turns of the catch-up the process runs by itself
+  ///  (lib/catchUp.ts), or 0 for none. A long-running host needs nothing
+  ///  to call /api/sync: on by default wherever the watchers are, since
+  ///  that is how a host says it lives on.
+  syncTimerSeconds: number;
   networkLabel: string;
   apple: AppleEnv | null;
   google: GoogleEnv | null;
@@ -214,6 +219,28 @@ function positiveInt(value: string | undefined, fallback: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
+/// Is this a host whose process lives on between requests? CHAIN_WATCHERS
+/// says so either way; unset, every host but Vercel is taken for one.
+function longRunning(env: Record<string, string | undefined>): boolean {
+  return env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL;
+}
+
+export const SYNC_TIMER_DEFAULT_SECONDS = 60;
+export const SYNC_TIMER_MIN_SECONDS = 5;
+
+/// SYNC_TIMER: "off" (or 0) for no timer, a number of seconds for one, and
+/// unset for the default: every 60 seconds where the watchers are on, none
+/// where they are off. Set a number together with CHAIN_WATCHERS=off to
+/// have the timer without the watchers.
+export function syncTimerSeconds(env: Record<string, string | undefined> = process.env): number {
+  const v = env.SYNC_TIMER?.trim().toLowerCase();
+  if (!v) return longRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
+  if (v === "off" || v === "0") return 0;
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n < 0) return longRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
+  return Math.max(n, SYNC_TIMER_MIN_SECONDS);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
   const missing = ["RPC_URL", "CHAIN_ID", "CONTRACT_ADDRESS", "OPERATOR_PRIVATE_KEY"].filter((k) => !env[k]);
   if (missing.length > 0) {
@@ -250,7 +277,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
       mintEnabled: env.MINT_API !== "off",
       mintLimitPerIp: positiveInt(env.MINT_LIMIT_PER_IP, 5),
       mintLimitPerDay: positiveInt(env.MINT_LIMIT_PER_DAY, 500),
-      watchers: env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL,
+      watchers: longRunning(env),
+      syncTimerSeconds: syncTimerSeconds(env),
       networkLabel: env.NETWORK_LABEL || (chainId === ANVIL_CHAIN_ID ? "Local chain" : `Testnet ${chainId}`),
       apple: appleEnv(env),
       google: googleEnv(env),

@@ -17,7 +17,8 @@ import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type Apple
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
 import type { EditionEnv } from "./config";
-import { redisApplePassStore, redisGoogleObjectStore, upstashKv } from "./kv";
+import { issuerClientKey } from "./caller";
+import { redisApplePassStore, redisGoogleObjectStore, storeKv } from "./kv";
 import { allowSpend } from "./limits";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
@@ -419,10 +420,10 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
     mode: "gated",
     publicClient,
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
-    ...(redis ? { stores: kvStores(upstashKv(redis), { chainId: config.chainId, contract: edition.contract, prefix: `${prefix}issuer:` }) } : {}),
+    ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: edition.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {
-      ...(redis ? { limiter: kvRateLimiter(upstashKv(redis), { prefix: `${prefix}rl:` }) } : {}),
-      ...(process.env.VERCEL ? { trustProxy: "vercel" as const } : {}),
+      ...(redis ? { limiter: kvRateLimiter(storeKv(redis), { prefix: `${prefix}rl:` }) } : {}),
+      clientKey: issuerClientKey(),
     },
     providers,
     render,
@@ -497,7 +498,7 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
     });
 
     const cursorKey = `${prefix}sync-cursor`;
-    const stored = redis ? await redis.get<string>(cursorKey) : null;
+    const stored = redis ? await redis.get(cursorKey) : null;
     const head = await publicClient.getBlockNumber();
     const from = stored ? BigInt(stored) : memoryCursor;
     let transfers = 0;
@@ -527,7 +528,7 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
       }
       // One fan-out however many PassUpdate logs the span holds, and none
       // for a log that `announce` already served.
-      const served = redis ? BigInt((await redis.get<string>(`${prefix}announced-block`)) ?? "0") : memoryAnnounced;
+      const served = redis ? BigInt((await redis.get(`${prefix}announced-block`)) ?? "0") : memoryAnnounced;
       const announced = changed.some((log) => {
         if (log.blockNumber !== null && log.blockNumber <= served) return false;
         const args = log.args as { tokenId?: bigint; fromTokenId?: bigint; toTokenId?: bigint };

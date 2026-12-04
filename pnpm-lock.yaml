@@ -77,6 +77,9 @@ importers:
       '@erc8426/react':
         specifier: workspace:^
         version: link:../../packages/react
+      '@redis/client':
+        specifier: ^6.4.0
+        version: 6.4.0
       '@upstash/redis':
         specifier: ^1.39.0
         version: 1.39.0
@@ -680,6 +683,18 @@ packages:
 
   '@oxc-project/types@0.152.0':
     resolution: {integrity: sha512-oM/5rLBm2tPkg0iBgkH/FOeR3PCDpY19GTgAZjMFM8h9WI9VW7cLgzp6nwtarYKmovavIQZ+Fe/RKX/8C8O/Rw==}
+
+  '@redis/client@6.4.0':
+    resolution: {integrity: sha512-XEFSX0W1BUVFwtWC41vk5P/U5CqvacBWypFbmYHdF1gJeIYWWmEzsM2R5mPb+65SdODFQk7xuuMPFP6s1t9nhw==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@node-rs/xxhash': ^1.1.0
+      '@opentelemetry/api': '>=1 <2'
+    peerDependenciesMeta:
+      '@node-rs/xxhash':
+        optional: true
+      '@opentelemetry/api':
+        optional: true
 
   '@rolldown/binding-android-arm-eabi@1.2.12':
     resolution: {integrity: sha512-dB/a1214qKfHMXCpgqR4OZT+jS4kTyEXbQGJPqzobt5EwH5rX080pxE37alt3RzvR1bf1Yz/yGqRfrYAxuPw0A==}
@@ -2020,6 +2035,8 @@ snapshots:
   '@openzeppelin/contracts@5.1.0': {}
 
   '@oxc-project/types@0.152.0': {}
+
+  '@redis/client@6.4.0': {}
 
   '@rolldown/binding-android-arm-eabi@1.2.12':
     optional: true

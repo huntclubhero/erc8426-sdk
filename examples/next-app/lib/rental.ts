@@ -5,7 +5,8 @@ import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type Apple
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
 import type { RentalEnv } from "./config";
-import { redisApplePassStore, redisGoogleObjectStore, upstashKv } from "./kv";
+import { issuerClientKey } from "./caller";
+import { redisApplePassStore, redisGoogleObjectStore, storeKv } from "./kv";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
@@ -101,7 +102,7 @@ async function createRentalRuntime(rt: Runtime, rental: RentalEnv): Promise<Rent
     if (redis) await redis.set(`${prefix}${k}`, v);
     else memory.set(k, v);
   };
-  const get = async (k: string) => (redis ? ((await redis.get<string | number>(`${prefix}${k}`)) ?? null) : (memory.get(k) ?? null));
+  const get = async (k: string) => (redis ? ((await redis.get(`${prefix}${k}`)) ?? null) : (memory.get(k) ?? null));
 
   const read = async (tokenId: string) => {
     const id = BigInt(tokenId);
@@ -208,10 +209,10 @@ async function createRentalRuntime(rt: Runtime, rental: RentalEnv): Promise<Rent
     // the owner, for every action, acquire included.
     entitlement: rental4907(),
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
-    ...(redis ? { stores: kvStores(upstashKv(redis), { chainId: config.chainId, contract: rental.contract, prefix: `${prefix}issuer:` }) } : {}),
+    ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: rental.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {
-      ...(redis ? { limiter: kvRateLimiter(upstashKv(redis), { prefix: `${prefix}rl:` }) } : {}),
-      ...(process.env.VERCEL ? { trustProxy: "vercel" as const } : {}),
+      ...(redis ? { limiter: kvRateLimiter(storeKv(redis), { prefix: `${prefix}rl:` }) } : {}),
+      clientKey: issuerClientKey(),
     },
     providers,
     render,

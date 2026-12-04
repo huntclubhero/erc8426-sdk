@@ -1,40 +1,33 @@
-import { Redis } from "@upstash/redis";
 import type { KeyValueStore } from "@erc8426/issuer";
 import type { ApplePassRecord, ApplePassStore, DeviceRegistration } from "@erc8426/apple";
 import { MAX_REGISTRATIONS_PER_PASS, SUPERSEDED_PUSH_WINDOW_MS } from "@erc8426/apple";
 import type { GoogleObjectRecord, GoogleObjectStore } from "@erc8426/google";
 
-/// Shared state for serverless hosting (Vercel and similar), where every
-/// request may land on a different instance and in-memory stores would not
-/// agree. One Upstash Redis (Vercel KV is Upstash) backs the issuer's nonces,
-/// pass records and links, the Apple pass records and device registrations,
-/// the Google object records, the operator lock and the rate limits.
+import type { StoreClient } from "./store";
+
+/// Shared state for hosts with more than one instance, or one that restarts:
+/// in-memory stores would not agree, or would not last. One Redis backs the
+/// issuer's nonces, pass records and links, the Apple pass records and
+/// device registrations, the Google object records, the operator lock and
+/// the rate limits.
 ///
-/// Off unless UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN (or the
-/// KV_REST_API_* names the Vercel integration sets) are present.
+/// Everything here is written against StoreClient (lib/store.ts), the few
+/// Redis commands the app sends, so it is the same code on Upstash over
+/// REST and on a Redis or Valkey over the Redis protocol. Which one a
+/// deployment gets is decided in lib/storeFromEnv.ts.
 
-export function redisFromEnv(env: NodeJS.ProcessEnv = process.env): Redis | null {
-  const url = env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL;
-  const token = env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN;
-  if (!url || !token) return null;
-  // automaticDeserialization off: the stores write JSON strings and parse
-  // them themselves. With it on, Upstash parses a stored JSON string into an
-  // object on read, and kvStores would then JSON.parse an object.
-  return new Redis({ url, token, automaticDeserialization: false });
-}
-
-/// The issuer's KeyValueStore on Upstash. GETDEL is atomic, which is what
-/// keeps a nonce single-use across instances.
-export function upstashKv(redis: Redis): KeyValueStore {
+/// The issuer's KeyValueStore on the shared store. GETDEL is atomic, which
+/// is what keeps a nonce single-use across instances.
+export function storeKv(redis: StoreClient): KeyValueStore {
   return {
-    get: (k) => redis.get<string>(k),
+    get: (k) => redis.get(k),
     async set(k, v, o = {}) {
-      const opts: { ex?: number; nx?: true } = {};
+      const opts: { ex?: number; nx?: boolean } = {};
       if (o.ttlSeconds) opts.ex = o.ttlSeconds;
       if (o.onlyIfAbsent) opts.nx = true;
-      return (await redis.set(k, v, opts as never)) === "OK";
+      return (await redis.set(k, v, opts)) === "OK";
     },
-    getDel: (k) => redis.getdel<string>(k),
+    getDel: (k) => redis.getdel(k),
     del: async (k) => void (await redis.del(k)),
     // Atomic set operations. The issuer's rate per pass keeps what a pass
     // is owed in sets (without them it keeps no rate), and they keep the
@@ -42,7 +35,7 @@ export function upstashKv(redis: Redis): KeyValueStore {
     // instances write it at once.
     setAdd: async (k, member) => void (await redis.sadd(k, member)),
     setRemove: async (k, member) => void (await redis.srem(k, member)),
-    setMembers: async (k) => (await redis.smembers(k)).map(String),
+    setMembers: (k) => redis.smembers(k),
     // INCR, with the expiry set when the counter is created, so the rate
     // limiter's count is exact across instances (without incr the limiter
     // reads and writes the counter back and racing requests undercount).
@@ -105,7 +98,7 @@ return 'added'
 /// evicted (a pass with more than MAX legacy devices migrates them all; the
 /// APNs client still bounds a push to MAX_PUSH_TOKENS_PER_PASS). Only a device
 /// the store has never seen is a newcomer the cap refuses.
-export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStore {
+export function redisApplePassStore(redis: StoreClient, prefix: string): ApplePassStore {
   const passKey = (serial: string) => `${prefix}apple:pass:${serial}`;
   const regKey = (d: string, t: string, s: string) => `${prefix}apple:reg:${d}:${t}:${s}`;
   const deviceKey = (d: string, t: string) => `${prefix}apple:device:${d}:${t}`;
@@ -120,12 +113,12 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
     pushToken: r.pushToken,
   });
   const tokensOf = async (devices: string[], t: string, s: string): Promise<string[]> => {
-    const regs = await Promise.all(devices.map(async (d) => decode<DeviceRegistration>(await redis.get<string>(regKey(d, t, s)))));
+    const regs = await Promise.all(devices.map(async (d) => decode<DeviceRegistration>(await redis.get(regKey(d, t, s)))));
     return regs.filter((r): r is DeviceRegistration => r !== null).map((r) => r.pushToken);
   };
   return {
     async getPass(serial) {
-      return decode<ApplePassRecord>(await redis.get<string>(passKey(serial)));
+      return decode<ApplePassRecord>(await redis.get(passKey(serial)));
     },
     async putPass(record) {
       await redis.set(passKey(record.serial), encode(record));
@@ -136,7 +129,7 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
       const live = recentKey(r.passTypeIdentifier, r.serial);
       const superseded = supersededKey(r.passTypeIdentifier, r.serial);
       const tokens = serialKey(r.passTypeIdentifier, r.serial);
-      const previous = decode<DeviceRegistration>(await redis.get<string>(key));
+      const previous = decode<DeviceRegistration>(await redis.get(key));
       // live: holds a slot. superseded: freed by a rotation, needs a slot to
       // come back. legacy: a row from before the live list existed (see
       // above), keeps its slot. new: never seen, needs a slot.
@@ -152,7 +145,7 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
       const claim =
         state === "live"
           ? "live"
-          : await redis.eval<string[], string>(CLAIM_SLOT, [live], [device, String(MAX_REGISTRATIONS_PER_PASS), needsSlot ? "1" : "0"]);
+          : await redis.eval(CLAIM_SLOT, [live], [device, String(MAX_REGISTRATIONS_PER_PASS), needsSlot ? "1" : "0"]);
       // At the cap a device that needs a slot is refused: nobody is evicted,
       // and the refused device's row, tokens and (superseded) state are untouched.
       if (claim === "full") return "full" as const;
@@ -174,18 +167,17 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
     },
     async supersede(passType, serial) {
       const live = recentKey(passType, serial);
-      const devices = await redis.lrange<string>(live, 0, -1);
+      const devices = await redis.lrange(live, 0, -1);
       if (devices.length === 0) return;
       const at = Date.now();
-      const [first, ...rest] = devices.map((member) => ({ score: at, member }));
       const tx = redis.multi();
-      tx.zadd(supersededKey(passType, serial), first!, ...rest);
+      tx.zadd(supersededKey(passType, serial), ...devices.map((member) => ({ score: at, member })));
       tx.del(live);
       await tx.exec();
     },
     async unregister(device, passType, serial) {
       const key = regKey(device, passType, serial);
-      const previous = decode<DeviceRegistration>(await redis.get<string>(key));
+      const previous = decode<DeviceRegistration>(await redis.get(key));
       const tx = redis.multi();
       tx.del(key);
       tx.srem(deviceKey(device, passType), serial);
@@ -205,10 +197,10 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
       // list (newest last).
       const superseded = supersededKey(passType, serial);
       const [recent, everSuperseded, live, perSerial] = await Promise.all([
-        redis.zrange<string[]>(superseded, Date.now() - SUPERSEDED_PUSH_WINDOW_MS, "+inf", { byScore: true }),
-        redis.zrange<string[]>(superseded, "-inf", "+inf", { byScore: true }),
-        redis.lrange<string>(recentKey(passType, serial), 0, -1),
-        redis.smembers<string[]>(serialKey(passType, serial)),
+        redis.zrangeByScore(superseded, Date.now() - SUPERSEDED_PUSH_WINDOW_MS, "+inf"),
+        redis.zrangeByScore(superseded, "-inf", "+inf"),
+        redis.lrange(recentKey(passType, serial), 0, -1),
+        redis.smembers(serialKey(passType, serial)),
       ]);
       const [recentTokens, liveTokens, trackedTokens] = await Promise.all([
         tokensOf(recent.slice(-MAX_REGISTRATIONS_PER_PASS), passType, serial),
@@ -225,7 +217,7 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
     async removePushToken(pushToken) {
       const keys = await redis.smembers(tokenKey(pushToken));
       for (const key of keys) {
-        const r = decode<DeviceRegistration>(await redis.get<string>(key));
+        const r = decode<DeviceRegistration>(await redis.get(key));
         if (r) await this.unregister(r.deviceLibraryIdentifier, r.passTypeIdentifier, r.serial);
       }
       await redis.del(tokenKey(pushToken));
@@ -233,11 +225,11 @@ export function redisApplePassStore(redis: Redis, prefix: string): ApplePassStor
   };
 }
 
-export function redisGoogleObjectStore(redis: Redis, prefix: string): GoogleObjectStore {
+export function redisGoogleObjectStore(redis: StoreClient, prefix: string): GoogleObjectStore {
   const key = (serial: string) => `${prefix}google:object:${serial}`;
   return {
     async get(serial) {
-      return decode<GoogleObjectRecord>(await redis.get<string>(key(serial)));
+      return decode<GoogleObjectRecord>(await redis.get(key(serial)));
     },
     async put(serial, record) {
       await redis.set(key(serial), encode(record));
@@ -250,7 +242,7 @@ export function redisGoogleObjectStore(redis: Redis, prefix: string): GoogleObje
 
 /// Fixed-window counter. Returns false once `limit` hits were counted in the
 /// current window for `key`.
-export async function underLimit(redis: Redis, key: string, limit: number, windowSeconds: number): Promise<boolean> {
+export async function underLimit(redis: StoreClient, key: string, limit: number, windowSeconds: number): Promise<boolean> {
   const bucket = Math.floor(Date.now() / 1000 / windowSeconds);
   const k = `${key}:${bucket}`;
   const n = await redis.incr(k);
@@ -261,7 +253,7 @@ export async function underLimit(redis: Redis, key: string, limit: number, windo
 /// A cross-instance mutex with a lease, so two instances never send operator
 /// transactions with the same nonce. The lease outlives a stuck holder by at
 /// most `leaseSeconds`.
-export async function withLock<T>(redis: Redis, key: string, fn: () => Promise<T>, leaseSeconds = 60, waitMs = 45_000): Promise<T> {
+export async function withLock<T>(redis: StoreClient, key: string, fn: () => Promise<T>, leaseSeconds = 60, waitMs = 45_000): Promise<T> {
   const owner = crypto.randomUUID();
   const start = Date.now();
   for (;;) {

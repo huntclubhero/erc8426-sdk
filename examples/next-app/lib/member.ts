@@ -5,7 +5,8 @@ import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type Apple
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
 import type { EditionEnv } from "./config";
-import { redisApplePassStore, redisGoogleObjectStore, upstashKv } from "./kv";
+import { issuerClientKey } from "./caller";
+import { redisApplePassStore, redisGoogleObjectStore, storeKv } from "./kv";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
@@ -193,10 +194,10 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
     lostEntitlement: "dark",
     publicClient,
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
-    ...(redis ? { stores: kvStores(upstashKv(redis), { chainId: config.chainId, contract: member.contract, prefix: `${prefix}issuer:` }) } : {}),
+    ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: member.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {
-      ...(redis ? { limiter: kvRateLimiter(upstashKv(redis), { prefix: `${prefix}rl:` }) } : {}),
-      ...(process.env.VERCEL ? { trustProxy: "vercel" as const } : {}),
+      ...(redis ? { limiter: kvRateLimiter(storeKv(redis), { prefix: `${prefix}rl:` }) } : {}),
+      clientKey: issuerClientKey(),
     },
     providers,
     render,

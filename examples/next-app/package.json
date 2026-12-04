@@ -19,6 +19,7 @@
     "@erc8426/google": "workspace:^",
     "@erc8426/issuer": "workspace:^",
     "@erc8426/react": "workspace:^",
+    "@redis/client": "^6.4.0",
     "@upstash/redis": "^1.39.0",
     "next": "^15.5.4",
     "react": "^19.1.0",
