@@ -59,6 +59,10 @@ export function describeStore(url: string): string {
 
 class NoAnswer extends Error {}
 
+/// Waits are measured on the monotonic clock: a wall clock that is being
+/// corrected must not stretch or cut them.
+const now = () => performance.now();
+
 export function redisProtocolStore(url: string, options: RedisProtocolOptions = {}): StoreClient {
   const timeoutMs = options.timeoutMs ?? timeoutFromEnv();
   const log = options.log ?? ((line: string) => console.warn(line));
@@ -96,14 +100,14 @@ export function redisProtocolStore(url: string, options: RedisProtocolOptions = 
     c.on("error", (e: Error) => {
       if (client !== c) return;
       lastError = e;
-      if (!missingSince) missingSince = Date.now();
+      if (!missingSince) missingSince = now();
       if (!reportedDown) {
         reportedDown = true;
         log(`[store] ${where}: ${e.message}. Trying again, with a longer wait each time.`);
       }
     });
     c.on("connect", () => {
-      if (client === c) openedAt = Date.now();
+      if (client === c) openedAt = now();
     });
     c.on("ready", () => {
       if (client !== c) return;
@@ -118,7 +122,7 @@ export function redisProtocolStore(url: string, options: RedisProtocolOptions = 
     client = c;
     // Kept from the client before this one, if that one was let go while
     // the store could not be reached: the wait is counted from the outage.
-    if (!missingSince) missingSince = Date.now();
+    if (!missingSince) missingSince = now();
     openedAt = 0;
     // connect() keeps trying under the reconnect strategy and settles only
     // when the client is ready or closed; its errors arrive as events.
@@ -139,8 +143,8 @@ export function redisProtocolStore(url: string, options: RedisProtocolOptions = 
 
   const whenReady = async (c: Client): Promise<void> => {
     if (c.isReady) return;
-    if (!missingSince) missingSince = Date.now();
-    const left = missingSince + timeoutMs - Date.now();
+    if (!missingSince) missingSince = now();
+    const left = missingSince + timeoutMs - now();
     if (left > 0) {
       await new Promise<void>((resolve) => {
         const wake = () => {
@@ -155,7 +159,7 @@ export function redisProtocolStore(url: string, options: RedisProtocolOptions = 
     }
     // A socket that opened and then said nothing for the whole wait (a
     // server that accepts and does not answer) is not worth keeping.
-    if (openedAt && Date.now() - openedAt >= timeoutMs) drop(c);
+    if (openedAt && now() - openedAt >= timeoutMs) drop(c);
     throw unavailable(closed ? "is closed" : "cannot be reached");
   };
 

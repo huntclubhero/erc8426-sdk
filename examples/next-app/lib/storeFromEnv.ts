@@ -6,8 +6,8 @@ import { upstashFromEnv } from "./storeUpstash";
 /// client so it can be checked without opening anything.
 ///
 /// The Upstash REST names win when both kinds are set. A deployment that
-/// worked before this choice existed keeps the store it had: the Vercel
-/// integration for Upstash sets REDIS_URL next to the REST names, and
+/// worked before this choice existed keeps the store it had: an Upstash
+/// integration can set a REDIS_URL of its own next to the REST names, and
 /// such a project must not move from REST to a socket per function by
 /// itself. To use REDIS_URL, take the REST names out of the environment.
 export type StoreChoice =
@@ -56,11 +56,4 @@ export function storeFromEnv(env: Env = process.env): StoreClient | null {
   }
   g.__erc8426Store = { key, store };
   return store;
-}
-
-/// Close the process's store client, if one was made. For shutdown.
-export async function closeStore(): Promise<void> {
-  const held = g.__erc8426Store;
-  g.__erc8426Store = undefined;
-  if (held?.store) await held.store.close().catch(() => undefined);
 }

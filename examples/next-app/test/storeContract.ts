@@ -62,12 +62,19 @@ export function storeContract(name: string, getStore: () => StoreClient, runPref
       }
     });
 
+    // The waits below are generous on purpose. A key's life is counted by
+    // the store's wall clock, and a clock that is being corrected (a virtual
+    // machine's can be set back most of a second, every half minute) makes
+    // a key outlive its ttl by that much. So "gone" is asked well after the
+    // ttl, and "still there" only of keys with a long one.
     it("set with ttlSeconds expires", async () => {
       const { kv, k } = setup();
-      expect(await kv.set(k("t"), "v", { ttlSeconds: 1 })).toBe(true);
-      expect(await kv.get(k("t"))).toBe("v");
-      await sleep(1_300);
-      expect(await kv.get(k("t"))).toBeNull();
+      expect(await kv.set(k("long"), "v", { ttlSeconds: 60 })).toBe(true);
+      expect(await kv.get(k("long"))).toBe("v");
+      expect(await kv.set(k("short"), "v", { ttlSeconds: 1 })).toBe(true);
+      await sleep(2_500);
+      expect(await kv.get(k("short"))).toBeNull();
+      expect(await kv.get(k("long"))).toBe("v");
     });
 
     it("onlyIfAbsent writes once and leaves the first value", async () => {
@@ -75,12 +82,15 @@ export function storeContract(name: string, getStore: () => StoreClient, runPref
       expect(await kv.set(k("n"), "first", { onlyIfAbsent: true })).toBe(true);
       expect(await kv.set(k("n"), "second", { onlyIfAbsent: true })).toBe(false);
       expect(await kv.get(k("n"))).toBe("first");
-      // With a ttl as well (the lease the sync and the lock take).
+      // With a ttl as well (the lease the sync and the lock take): held
+      // while it lasts, and free to take again once it has run out.
+      expect(await kv.set(k("held"), "1", { onlyIfAbsent: true, ttlSeconds: 60 })).toBe(true);
+      expect(await kv.set(k("held"), "2", { onlyIfAbsent: true, ttlSeconds: 60 })).toBe(false);
+      expect(await kv.get(k("held"))).toBe("1");
       expect(await kv.set(k("lease"), "1", { onlyIfAbsent: true, ttlSeconds: 1 })).toBe(true);
-      expect(await kv.set(k("lease"), "2", { onlyIfAbsent: true, ttlSeconds: 1 })).toBe(false);
-      await sleep(1_300);
-      expect(await kv.set(k("lease"), "3", { onlyIfAbsent: true, ttlSeconds: 1 })).toBe(true);
-      expect(await kv.get(k("lease"))).toBe("3");
+      await sleep(2_500);
+      expect(await kv.set(k("lease"), "2", { onlyIfAbsent: true, ttlSeconds: 60 })).toBe(true);
+      expect(await kv.get(k("lease"))).toBe("2");
     });
 
     it("onlyIfAbsent has one winner among callers at once", async () => {
@@ -127,12 +137,12 @@ export function storeContract(name: string, getStore: () => StoreClient, runPref
       expect([...results].sort((a, b) => a - b)).toEqual(Array.from({ length: 40 }, (_, i) => i + 1));
       expect(await kv.incr!(k("hits"), 60)).toBe(41);
       // The window is the one the first hit opened: a later hit does not
-      // push it back.
-      expect(await kv.incr!(k("window"), 2)).toBe(1);
-      await sleep(1_200);
-      expect(await kv.incr!(k("window"), 2)).toBe(2);
-      await sleep(1_200);
-      expect(await kv.incr!(k("window"), 2)).toBe(1);
+      // push it back. The second hit asks for ten minutes; were its ttl
+      // taken, the counter would still be there for the third.
+      expect(await kv.incr!(k("window"), 1)).toBe(1);
+      expect(await kv.incr!(k("window"), 600)).toBe(2);
+      await sleep(2_500);
+      expect(await kv.incr!(k("window"), 1)).toBe(1);
     });
   });
 

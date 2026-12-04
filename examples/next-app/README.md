@@ -173,6 +173,7 @@ Set `REDIS_URL` to any Redis (6.2 or later) or Valkey: `redis://host:6379`, or `
 - **Which store wins.** If the Upstash REST names are set they win, and `REDIS_URL` is not used: a deployment that worked before this choice existed keeps the store it had. The app says so once in the log, and `/healthz` names the store in use. **To use `REDIS_URL`, remove `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `KV_REST_API_URL` and `KV_REST_API_TOKEN` from the environment.** If you are moving a project off Vercel, note that the Upstash integration there may have set a `REDIS_URL` of its own: do not carry that value over, set `REDIS_URL` to the new store.
 - **It has to last.** The store holds the pass records, the device registrations and the links. Give it a volume and persistence, or use a managed one: a store that comes back empty has forgotten every pass that is installed on a phone. Moving to a new store is the same loss unless the keys are copied (they all start with `erc8426-demo:`).
 - A private certificate authority in front of a `rediss://` store is given to Node the usual way, with `NODE_EXTRA_CA_CERTS`.
+- The tests of the Redis protocol client need a server to talk to: `REDIS_TEST_URL=redis://127.0.0.1:6379 pnpm test` (from the repository root). They write under a key prefix of their own, delete what they wrote and never flush. Without `REDIS_TEST_URL` they are skipped, and say so.
 
 ### The timer
 
