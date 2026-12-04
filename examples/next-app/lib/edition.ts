@@ -473,7 +473,7 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
   if (config.watchers) {
     onShutdown(watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 }));
     onShutdown(watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 }));
-    owedAtStart(issuer, config);
+    owedAtStart(issuer);
   }
 
   // Serverless catch-up, in the order of what matters.

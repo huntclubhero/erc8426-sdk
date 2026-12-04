@@ -33,6 +33,7 @@ vi.mock("../lib/rental", () => ({
   getRentalRuntime: async () => (configured.rental ? { issuer: issuer("rental") } : null),
 }));
 
+import { catchUpTimerStarted } from "../lib/host";
 import { catchUp, describeTurn, startLongRunning, type SignalSource } from "../lib/longRunning";
 import { onShutdown, shutdown, shuttingDown } from "../lib/shutdown";
 
@@ -111,8 +112,11 @@ describe("startLongRunning", () => {
 
   it("the timer is on by default on a long-running host, just over a minute apart, first turn two seconds in", async () => {
     const lines: string[] = [];
+    expect(catchUpTimerStarted()).toBe(false);
     const started = startLongRunning({ env: {}, signals: new FakeSignals(), log: (l) => lines.push(l) });
     expect(started?.loop).not.toBeNull();
+    // The issuers leave the owed sweep to the timer from here on.
+    expect(catchUpTimerStarted()).toBe(true);
     expect(lines).toEqual(["[catch up] on a timer in this process, every 65 s (SYNC_TIMER)"]);
     await vi.advanceTimersByTimeAsync(1_999);
     expect(turnsOf("pet.sync")).toBe(0);
@@ -140,6 +144,8 @@ describe("startLongRunning", () => {
   it("SYNC_TIMER sets the interval, turns it off, and turns it on where the watchers are off", async () => {
     const quiet = { signals: new FakeSignals(), log: () => undefined };
     expect(startLongRunning({ env: { SYNC_TIMER: "off" }, ...quiet })?.loop).toBeNull();
+    // No timer: each issuer keeps its own sweep (owedAtStart in lib/server.ts).
+    expect(catchUpTimerStarted()).toBe(false);
     reset();
     expect(startLongRunning({ env: { SYNC_TIMER: "0" }, ...quiet })?.loop).toBeNull();
     reset();

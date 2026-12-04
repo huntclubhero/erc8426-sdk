@@ -1,6 +1,6 @@
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 
-import { isLongRunning, syncTimerSeconds } from "./host";
+import { isLongRunning } from "./host";
 
 /// Server configuration, read from the environment at request time so one
 /// build runs against any chain. `pnpm chain` writes these for local mode;
@@ -32,11 +32,6 @@ export interface ServerConfig {
   /// Long-lived chain watchers. Off on serverless hosts, where /api/sync
   ///  catches up from the logs instead.
   watchers: boolean;
-  /// Seconds between turns of the catch-up the process runs by itself
-  ///  (lib/catchUp.ts), or 0 for none. A long-running host needs nothing
-  ///  to call /api/sync: on by default wherever the watchers are, since
-  ///  that is how a host says it lives on.
-  syncTimerSeconds: number;
   networkLabel: string;
   apple: AppleEnv | null;
   google: GoogleEnv | null;
@@ -258,7 +253,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
       mintLimitPerIp: positiveInt(env.MINT_LIMIT_PER_IP, 5),
       mintLimitPerDay: positiveInt(env.MINT_LIMIT_PER_DAY, 500),
       watchers: isLongRunning(env),
-      syncTimerSeconds: syncTimerSeconds(env),
       networkLabel: env.NETWORK_LABEL || (chainId === ANVIL_CHAIN_ID ? "Local chain" : `Testnet ${chainId}`),
       apple: appleEnv(env),
       google: googleEnv(env),

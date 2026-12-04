@@ -11,6 +11,13 @@ export function isLongRunning(env: Env = process.env): boolean {
   return env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL;
 }
 
+/// Whether the catch-up timer was started in this process (lib/longRunning.ts
+/// keeps what it started on globalThis). Asked by the issuers, which sweep
+/// their owed updates themselves where no timer does it for them.
+export function catchUpTimerStarted(): boolean {
+  return Boolean((globalThis as unknown as { __erc8426LongRunning?: { loop: unknown } }).__erc8426LongRunning?.loop);
+}
+
 /// Five seconds over the minute the catch-up is leased for (SYNC_EVERY in
 /// lib/server.ts and lib/edition.ts, the same in lib/member.ts). A turn that came
 /// exactly a minute after the last would race its own lease: the store

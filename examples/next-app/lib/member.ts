@@ -206,7 +206,7 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
 
   if (config.watchers) {
     onShutdown(watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 }));
-    owedAtStart(issuer, config);
+    owedAtStart(issuer);
   }
 
   const passOf = async (account: Address) => {
