@@ -1,5 +1,7 @@
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 
+import { isLongRunning, syncTimerSeconds } from "./host";
+
 /// Server configuration, read from the environment at request time so one
 /// build runs against any chain. `pnpm chain` writes these for local mode;
 /// see .env.example for testnet and real wallet mode.
@@ -217,28 +219,6 @@ function rentalEnv(env: NodeJS.ProcessEnv): RentalEnv | null {
 function positiveInt(value: string | undefined, fallback: number): number {
   const n = Number(value);
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
-}
-
-/// Is this a host whose process lives on between requests? CHAIN_WATCHERS
-/// says so either way; unset, every host but Vercel is taken for one.
-export function isLongRunning(env: Record<string, string | undefined> = process.env): boolean {
-  return env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL;
-}
-
-export const SYNC_TIMER_DEFAULT_SECONDS = 60;
-export const SYNC_TIMER_MIN_SECONDS = 5;
-
-/// SYNC_TIMER: "off" (or 0) for no timer, a number of seconds for one, and
-/// unset for the default: every 60 seconds where the watchers are on, none
-/// where they are off. Set a number together with CHAIN_WATCHERS=off to
-/// have the timer without the watchers.
-export function syncTimerSeconds(env: Record<string, string | undefined> = process.env): number {
-  const v = env.SYNC_TIMER?.trim().toLowerCase();
-  if (!v) return isLongRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
-  if (v === "off" || v === "0") return 0;
-  const n = Number(v);
-  if (!Number.isSafeInteger(n) || n < 0) return isLongRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
-  return Math.max(n, SYNC_TIMER_MIN_SECONDS);
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {

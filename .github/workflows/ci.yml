@@ -11,6 +11,21 @@ permissions:
 jobs:
   typescript:
     runs-on: ubuntu-latest
+    # A real store for the example app's Redis protocol client
+    # (examples/next-app/test/storeRedis.test.ts). Without REDIS_TEST_URL
+    # those tests are skipped.
+    services:
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      REDIS_TEST_URL: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

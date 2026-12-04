@@ -109,20 +109,21 @@ describe("startLongRunning", () => {
     expect(signals.listenerCount("SIGTERM")).toBe(0);
   });
 
-  it("the timer is on by default on a long-running host, once a minute, first turn two seconds in", async () => {
+  it("the timer is on by default on a long-running host, just over a minute apart, first turn two seconds in", async () => {
     const lines: string[] = [];
     const started = startLongRunning({ env: {}, signals: new FakeSignals(), log: (l) => lines.push(l) });
     expect(started?.loop).not.toBeNull();
-    expect(lines).toEqual(["[catch up] on a timer in this process, every 60 s (SYNC_TIMER)"]);
+    expect(lines).toEqual(["[catch up] on a timer in this process, every 65 s (SYNC_TIMER)"]);
     await vi.advanceTimersByTimeAsync(1_999);
     expect(turnsOf("pet.sync")).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(turnsOf("pet.sync")).toBe(1);
-    await vi.advanceTimersByTimeAsync(59_999);
+    // Never inside the minute the last turn's lease lasts.
+    await vi.advanceTimersByTimeAsync(64_999);
     expect(turnsOf("pet.sync")).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(turnsOf("pet.sync")).toBe(2);
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(10 * 65_000);
     expect(turnsOf("pet.sync")).toBe(12);
     expect(lines.filter((l) => l.startsWith("[catch up] pet:"))).toHaveLength(12);
   });
@@ -132,7 +133,7 @@ describe("startLongRunning", () => {
     const first = startLongRunning({ env: {}, signals, log: () => undefined });
     for (let i = 0; i < 5; i++) expect(startLongRunning({ env: { SYNC_TIMER: "5" }, signals, log: () => undefined })).toBe(first);
     expect(signals.listenerCount("SIGTERM")).toBe(1);
-    await vi.advanceTimersByTimeAsync(2_000 + 3 * 60_000);
+    await vi.advanceTimersByTimeAsync(2_000 + 3 * 65_000);
     expect(turnsOf("pet.sync")).toBe(4);
   });
 
@@ -154,7 +155,7 @@ describe("startLongRunning", () => {
     await shutdown();
     reset();
     startLongRunning({ env: { SYNC_TIMER: "soon" }, ...quiet });
-    await vi.advanceTimersByTimeAsync(2_000 + 60_000);
+    await vi.advanceTimersByTimeAsync(2_000 + 65_000);
     expect(turnsOf("pet.sync")).toBe(2);
   });
 
@@ -165,19 +166,19 @@ describe("startLongRunning", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     configured.pet = false;
     startLongRunning({ env: {}, signals: new FakeSignals(), log: () => undefined });
-    await vi.advanceTimersByTimeAsync(2_000 + 5 * 60_000);
+    await vi.advanceTimersByTimeAsync(2_000 + 5 * 65_000);
     // No configuration yet (the app before `pnpm chain`): six turns, one line.
     expect(warn.mock.calls.map((c) => c[0])).toEqual(["[catch up] Missing RPC_URL, CHAIN_ID, CONTRACT_ADDRESS, OPERATOR_PRIVATE_KEY."]);
     // It is configured now; then one step starts failing, and recovers.
     configured.pet = true;
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(65_000);
     expect(turnsOf("pet.sync")).toBe(1);
     fail.add("member.sync");
-    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.advanceTimersByTimeAsync(3 * 65_000);
     fail.clear();
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(65_000);
     fail.add("member.sync");
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(65_000);
     expect(warn.mock.calls.map((c) => c[0]).slice(1)).toEqual(["[catch up] member pass sync: member.sync failed", "[catch up] member pass sync: member.sync failed"]);
     expect(turnsOf("pet.sync")).toBe(6);
     warn.mockRestore();

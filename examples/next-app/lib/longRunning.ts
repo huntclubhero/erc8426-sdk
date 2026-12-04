@@ -1,4 +1,4 @@
-import { isLongRunning, syncTimerSeconds } from "./config";
+import { isLongRunning, syncTimerSeconds } from "./host";
 import { getEditionRuntime } from "./edition";
 import { startLoop, type Loop } from "./loop";
 import { getMemberRuntime } from "./member";
@@ -24,8 +24,10 @@ import type { Env } from "./store";
 ///    its start.
 ///
 /// Each of those is the function /api/sync and the pages call, with the
-/// lease it takes there: with a shared store, once a minute across every
-/// instance, however many of them run a timer. A step that fails is
+/// lease it takes there: with a shared store, once a minute at most across
+/// every instance, however many of them run a timer. A turn that finds a
+/// lease held (another instance, or a visitor's request, got there first)
+/// leaves that step to the next turn; the sweep is made every turn. A step that fails is
 /// reported and the others still run; nothing is skipped for good, since
 /// the cursor moves only after its logs were applied.
 

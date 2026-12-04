@@ -26,17 +26,22 @@ describe.skipIf(!url)(`Redis protocol client${url ? "" : " (skipped: set REDIS_T
 
   afterAll(async () => {
     await shared?.close();
-    // Take away what this run wrote, and nothing else.
-    const admin = createClient({ url: url!, RESP: 2, maintNotifications: "disabled" });
+    // Take away what this run wrote, and nothing else. One try: where the
+    // server cannot be reached the tests above have said so already.
+    const admin = createClient({ url: url!, RESP: 2, maintNotifications: "disabled", socket: { connectTimeout: 3_000, reconnectStrategy: false } });
     admin.on("error", () => undefined);
-    await admin.connect();
-    let cursor = "0";
-    do {
-      const reply = await admin.sendCommand<[string, string[]]>(["SCAN", cursor, "MATCH", `${RUN}*`, "COUNT", "500"]);
-      cursor = reply[0];
-      if (reply[1].length > 0) await admin.sendCommand(["DEL", ...reply[1]]);
-    } while (cursor !== "0");
-    await admin.close();
+    try {
+      await admin.connect();
+      let cursor = "0";
+      do {
+        const reply = await admin.sendCommand<[string, string[]]>(["SCAN", cursor, "MATCH", `${RUN}*`, "COUNT", "500"]);
+        cursor = reply[0];
+        if (reply[1].length > 0) await admin.sendCommand(["DEL", ...reply[1]]);
+      } while (cursor !== "0");
+      await admin.close();
+    } catch {
+      admin.destroy();
+    }
   });
 
   storeContract("Redis protocol client on a real server", store, RUN);
@@ -77,7 +82,8 @@ describe.skipIf(!url)(`Redis protocol client${url ? "" : " (skipped: set REDIS_T
         for (const s of sockets) s.destroy();
       };
       return {
-        url: `redis://${target.username || target.password ? `${target.username}:${target.password}@` : ""}127.0.0.1:${port}${target.pathname}`,
+        // The scheme, the user and the password of the real server, at the relay's port.
+        url: `${target.protocol}//${target.username || target.password ? `${target.username}:${target.password}@` : ""}127.0.0.1:${port}${target.pathname}`,
         accepted: () => accepted,
         /// Cut every open connection; new ones are still accepted.
         dropAll,
