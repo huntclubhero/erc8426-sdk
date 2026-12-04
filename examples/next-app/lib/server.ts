@@ -33,6 +33,7 @@ import petPassFullAbi from "@erc8426/contracts/abi/PetPass.json";
 import { issuerClientKey } from "./caller";
 import { loadConfig, type ServerConfig } from "./config";
 import { redisApplePassStore, redisGoogleObjectStore, storeKv, withLock } from "./kv";
+import { onShutdown } from "./shutdown";
 import type { StoreClient } from "./store";
 import { storeFromEnv } from "./storeFromEnv";
 import { CARE_ACTIONS, petPassAbi, type CareAction } from "./petAbi";
@@ -297,11 +298,12 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
   });
 
   // Rotation on an observed transfer, and pushes on PassUpdate. The fresh
-  // ownership read is the boundary either way; these keep links tidy.
+  // ownership read is the boundary either way; these keep links tidy. They
+  // stop watching when the process is told to stop.
   if (config.watchers) {
-    watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 });
-    watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 });
-    owedAtStart(issuer);
+    onShutdown(watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 }));
+    onShutdown(watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 }));
+    owedAtStart(issuer, config);
   }
 
   // Serverless catch-up: the same two hooks, driven from the logs between a
@@ -381,10 +383,14 @@ export async function owedAfter(issuer: Issuer): Promise<void> {
 /// updates it puts off, and try again where a call on the store failed.
 /// What another process left owed (the one before this one, stopped inside
 /// a pass's ten seconds or in the middle of an update; another instance on
-/// the same Redis that stopped) is made here: once when the issuer starts,
-/// and every five minutes after. The interval does not keep the process
-/// alive.
-export function owedAtStart(issuer: Issuer): void {
+/// the same Redis that stopped) is made by a sweep. With the catch-up timer
+/// on (the default on such a host, lib/longRunning.ts) the timer is that
+/// sweep: its first turn, seconds after the process starts, and every turn
+/// after. With the timer off (SYNC_TIMER=off) it is made here: once when
+/// the issuer starts, and every five minutes after. The interval does not
+/// keep the process alive.
+export function owedAtStart(issuer: Issuer, config: Pick<ServerConfig, "syncTimerSeconds">): void {
+  if (config.syncTimerSeconds > 0) return;
   const sweep = () => void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
   sweep();
   setInterval(sweep, 5 * 60_000).unref?.();

@@ -11,6 +11,7 @@ import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
 import { getRuntime, owedAtStart, type Runtime } from "./server";
+import { onShutdown } from "./shutdown";
 
 /// The member pass: the "go dark and come back" case of the ERC-1155 binding
 /// draft, as a third issuer in the same app (its own contract, its own path
@@ -204,8 +205,8 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
   });
 
   if (config.watchers) {
-    watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 });
-    owedAtStart(issuer);
+    onShutdown(watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 }));
+    owedAtStart(issuer, config);
   }
 
   const passOf = async (account: Address) => {

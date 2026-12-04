@@ -221,7 +221,7 @@ function positiveInt(value: string | undefined, fallback: number): number {
 
 /// Is this a host whose process lives on between requests? CHAIN_WATCHERS
 /// says so either way; unset, every host but Vercel is taken for one.
-function longRunning(env: Record<string, string | undefined>): boolean {
+export function isLongRunning(env: Record<string, string | undefined> = process.env): boolean {
   return env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL;
 }
 
@@ -234,10 +234,10 @@ export const SYNC_TIMER_MIN_SECONDS = 5;
 /// have the timer without the watchers.
 export function syncTimerSeconds(env: Record<string, string | undefined> = process.env): number {
   const v = env.SYNC_TIMER?.trim().toLowerCase();
-  if (!v) return longRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
+  if (!v) return isLongRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
   if (v === "off" || v === "0") return 0;
   const n = Number(v);
-  if (!Number.isSafeInteger(n) || n < 0) return longRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
+  if (!Number.isSafeInteger(n) || n < 0) return isLongRunning(env) ? SYNC_TIMER_DEFAULT_SECONDS : 0;
   return Math.max(n, SYNC_TIMER_MIN_SECONDS);
 }
 
@@ -277,7 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
       mintEnabled: env.MINT_API !== "off",
       mintLimitPerIp: positiveInt(env.MINT_LIMIT_PER_IP, 5),
       mintLimitPerDay: positiveInt(env.MINT_LIMIT_PER_DAY, 500),
-      watchers: longRunning(env),
+      watchers: isLongRunning(env),
       syncTimerSeconds: syncTimerSeconds(env),
       networkLabel: env.NETWORK_LABEL || (chainId === ANVIL_CHAIN_ID ? "Local chain" : `Testnet ${chainId}`),
       apple: appleEnv(env),
