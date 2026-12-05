@@ -7,8 +7,9 @@ import { storeFromEnv } from "./storeFromEnv";
 /// chain call, ever: an RPC that is slow must not take the app out of
 /// rotation, and authorization reads the chain per request anyway.
 ///
-///  - /healthz (this): 200 when the app is configured and its store
-///    answers; 503 when not. Point the load balancer here.
+///  - /healthz (this): 200 when the app is configured (its link secret
+///    included, where the issuers require one) and its store answers; 503
+///    when not. Point the load balancer here.
 ///  - /livez: 200 whenever the process can answer at all. It does not look
 ///    at the store, so a store outage does not get the process restarted
 ///    (a restart does not bring a store back). Point the container's own
@@ -30,6 +31,25 @@ const REUSE_MS = 2_000;
 
 const g = globalThis as unknown as { __erc8426Health?: { at: number; result: Promise<Health> } };
 
+/// Why the issuers would refuse ISSUER_LINK_SECRET, or null when they take
+/// it. @erc8426/issuer refuses a secret under 32 bytes anywhere, and no
+/// secret at all in production (NODE_ENV=production, which the container
+/// sets). Every page would then answer 500, so the instance is not ready.
+function linkSecretRefused(env: Env): string | null {
+  const secret = env.ISSUER_LINK_SECRET;
+  if (!secret) return env.NODE_ENV === "production" ? "ISSUER_LINK_SECRET is not set, and the issuers refuse to start in production without it." : null;
+  const bytes = new TextEncoder().encode(secret).byteLength;
+  return bytes < 32 ? `ISSUER_LINK_SECRET is ${bytes} bytes; the issuers need at least 32.` : null;
+}
+
+/// A load balancer asks every few seconds: a reason is logged once.
+const warned = new Set<string>();
+function warnOnce(line: string): void {
+  if (warned.has(line)) return;
+  warned.add(line);
+  console.warn(line);
+}
+
 async function check(env: Env, store: () => StoreClient | null): Promise<Health> {
   let client: StoreClient | null;
   try {
@@ -40,6 +60,11 @@ async function check(env: Env, store: () => StoreClient | null): Promise<Health>
   }
   const kind = client?.kind ?? "memory";
   if (!loadConfig(env as NodeJS.ProcessEnv).ok) return { ok: false, store: kind, error: "not_configured" };
+  const refused = linkSecretRefused(env);
+  if (refused) {
+    warnOnce(`[health] ${refused}`);
+    return { ok: false, store: kind, error: "not_configured" };
+  }
   if (!client) return { ok: true, store: kind };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

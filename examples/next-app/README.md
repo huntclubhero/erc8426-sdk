@@ -193,7 +193,7 @@ The watchers poll the chain once a second each: about four requests a second wit
 
 ### Health
 
-- `GET /healthz`: 200 `{ "ok": true, "store": "redis" }` when the app is configured and its store answers a `PING`, 503 with an `error` code when not. No chain call. **Point the load balancer here.** An answer is reused for two seconds, so the check costs the store one command every two seconds at most.
+- `GET /healthz`: 200 `{ "ok": true, "store": "redis" }` when the app is configured and its store answers a `PING`, 503 with an `error` code when not. Configured includes `ISSUER_LINK_SECRET`: the issuers refuse to start in production without one of 32 bytes or more, and an instance whose every page would answer 500 is not ready. No chain call. **Point the load balancer here.** An answer is reused for two seconds, so the check costs the store one command every two seconds at most.
 - `GET /livez`: 200 whenever the process can answer. It does not look at the store. **Point the container's own health check here**: a store that is down is not cured by restarting the app, and `/healthz` already takes the instance out of rotation.
 
 ### Who is calling (rate limits)

@@ -51,6 +51,26 @@ describe("/healthz", () => {
     ).toEqual({ ok: false, store: "memory", error: "store_misconfigured" });
   });
 
+  it("not ok where the issuers would refuse the link secret: every page would answer 500", async () => {
+    const production = { ...configured, NODE_ENV: "production" };
+    const notConfigured = { ok: false, store: "memory", error: "not_configured" };
+    // None, in production (the container sets NODE_ENV=production).
+    expect(await health(production, () => null)).toEqual(notConfigured);
+    forgetHealth();
+    // Under 32 bytes, anywhere.
+    expect(await health({ ...production, ISSUER_LINK_SECRET: "x".repeat(31) }, () => null)).toEqual(notConfigured);
+    forgetHealth();
+    expect(await health({ ...configured, ISSUER_LINK_SECRET: "x".repeat(31) }, () => null)).toEqual(notConfigured);
+    forgetHealth();
+    // 32 bytes or more is taken, and none at all outside production (the
+    // issuers make a random one per process there).
+    expect(await health({ ...production, ISSUER_LINK_SECRET: "x".repeat(32) }, () => null)).toEqual({ ok: true, store: "memory" });
+    forgetHealth();
+    expect(await health(configured, () => null)).toEqual({ ok: true, store: "memory" });
+    // The reason goes to the log, once, and never to the caller.
+    expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).toContain("ISSUER_LINK_SECRET is not set");
+  });
+
   it("asks the store once however often it is asked within two seconds", async () => {
     vi.useFakeTimers();
     const ping = vi.fn(async () => undefined);
