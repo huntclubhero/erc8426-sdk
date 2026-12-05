@@ -30,10 +30,13 @@ import {
 
 import petPassFullAbi from "@erc8426/contracts/abi/PetPass.json";
 
-import type { Redis } from "@upstash/redis";
-
+import { issuerClientKey } from "./caller";
 import { loadConfig, type ServerConfig } from "./config";
-import { redisApplePassStore, redisFromEnv, redisGoogleObjectStore, upstashKv, withLock } from "./kv";
+import { catchUpTimerStarted } from "./host";
+import { redisApplePassStore, redisGoogleObjectStore, storeKv, withLock } from "./kv";
+import { onShutdown } from "./shutdown";
+import type { StoreClient } from "./store";
+import { storeFromEnv } from "./storeFromEnv";
 import { CARE_ACTIONS, petPassAbi, type CareAction } from "./petAbi";
 import { mood, petColor, petName, shortHex, utcMinute, type PetState } from "./pet";
 import { previewProvider } from "./previewProvider";
@@ -53,8 +56,10 @@ export interface Runtime {
   ///  `fn` gets the nonce to send with and must send exactly one
   ///  transaction with it.
   withOperator<T>(fn: (nonce: number) => Promise<T>): Promise<T>;
-  /// The shared store on serverless hosts, or null for a single process.
-  redis: Redis | null;
+  /// The shared store (Upstash over REST, or a Redis or Valkey over the
+  ///  Redis protocol), or null for a single process that keeps everything
+  ///  in memory.
+  redis: StoreClient | null;
   /// Key prefix for everything this deployment keeps in Redis.
   prefix: string;
   /// Catch the issuer up with Transfer and PassUpdate logs since the last
@@ -129,7 +134,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
   const publicClient = createPublicClient({ chain, transport: http(config.rpcUrl), pollingInterval: 1_000 }) as PublicClient;
   const operator = createWalletClient({ account: privateKeyToAccount(config.operatorKey), chain, transport: http(config.rpcUrl) });
 
-  const redis = redisFromEnv();
+  const redis = storeFromEnv();
   const prefix = `erc8426-demo:${config.chainId}:${config.contract.toLowerCase()}:`;
 
   // The nonce is chosen under the lock as the larger of the chain's pending
@@ -142,7 +147,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
     const address = operator.account.address;
     for (let attempt = 0; ; attempt++) {
       const chainNonce = await publicClient.getTransactionCount({ address, blockTag: "pending" });
-      const stored = redis ? Number((await redis.get<string>(nonceKey)) ?? 0) : 0;
+      const stored = redis ? Number((await redis.get(nonceKey)) ?? 0) : 0;
       const nonce = Math.max(chainNonce, stored);
       try {
         const result = await fn(nonce);
@@ -276,14 +281,16 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
     // Links are derived from this secret (0.3.0): set ISSUER_LINK_SECRET
     // (32+ bytes, the same on every instance) before deploying as production.
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
-    ...(redis ? { stores: kvStores(upstashKv(redis), { chainId: config.chainId, contract: config.contract, prefix: `${prefix}issuer:` }) } : {}),
+    ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: config.contract, prefix: `${prefix}issuer:` }) } : {}),
     // One rate limit across every instance (the in-memory limiter counts per
-    // lambda), keyed by the address Vercel puts in x-real-ip. The CDN
-    // headers Vercel passes through from the client (cf-connecting-ip,
-    // true-client-ip) are spoofable and are not consulted.
+    // instance). Who a caller is comes from lib/caller.ts: on Vercel the
+    // address Vercel puts in x-real-ip (the CDN headers Vercel passes
+    // through from the client, cf-connecting-ip and true-client-ip, are
+    // spoofable and are not consulted); elsewhere the header TRUST_PROXY
+    // names, and with none named every caller is counted as one.
     rateLimit: {
-      ...(redis ? { limiter: kvRateLimiter(upstashKv(redis), { prefix: `${prefix}rl:` }) } : {}),
-      ...(process.env.VERCEL ? { trustProxy: "vercel" as const } : {}),
+      ...(redis ? { limiter: kvRateLimiter(storeKv(redis), { prefix: `${prefix}rl:` }) } : {}),
+      clientKey: issuerClientKey(),
     },
     providers,
     render,
@@ -292,10 +299,11 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
   });
 
   // Rotation on an observed transfer, and pushes on PassUpdate. The fresh
-  // ownership read is the boundary either way; these keep links tidy.
+  // ownership read is the boundary either way; these keep links tidy. They
+  // stop watching when the process is told to stop.
   if (config.watchers) {
-    watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 });
-    watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 });
+    onShutdown(watchTransfers({ client: publicClient, issuer, pollingInterval: 1_000 }));
+    onShutdown(watchPassUpdates({ client: publicClient, issuer, pollingInterval: 1_000 }));
     owedAtStart(issuer);
   }
 
@@ -313,7 +321,7 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
     if (redis && (await redis.set(`${prefix}sync-lease`, "1", { nx: true, ex: SYNC_EVERY })) !== "OK") return null;
     {
       const cursorKey = `${prefix}sync-cursor`;
-      const stored = redis ? await redis.get<string>(cursorKey) : null;
+      const stored = redis ? await redis.get(cursorKey) : null;
       const from = stored ? BigInt(stored) : memoryCursor;
       const head = await publicClient.getBlockNumber();
       if (from > head) return { from: from.toString(), to: head.toString(), transfers: 0, updates: 0 };
@@ -376,10 +384,14 @@ export async function owedAfter(issuer: Issuer): Promise<void> {
 /// updates it puts off, and try again where a call on the store failed.
 /// What another process left owed (the one before this one, stopped inside
 /// a pass's ten seconds or in the middle of an update; another instance on
-/// the same Redis that stopped) is made here: once when the issuer starts,
-/// and every five minutes after. The interval does not keep the process
-/// alive.
+/// the same Redis that stopped) is made by a sweep. Where the catch-up timer
+/// runs (the default on such a host, lib/longRunning.ts) the timer is that
+/// sweep: its first turn, seconds after the process starts, and every turn
+/// after. Where it does not (SYNC_TIMER=off) the sweep is made here: once
+/// when the issuer starts, and every five minutes after. The interval does
+/// not keep the process alive.
 export function owedAtStart(issuer: Issuer): void {
+  if (catchUpTimerStarted()) return;
   const sweep = () => void issuer.sendOwed().catch((e: Error) => console.warn(`[owed updates] ${e.message}`));
   sweep();
   setInterval(sweep, 5 * 60_000).unref?.();

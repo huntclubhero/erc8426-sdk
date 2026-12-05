@@ -1,28 +1,51 @@
 import type { Redis } from "@upstash/redis";
-import { MAX_REGISTRATIONS_PER_PASS, MAX_PUSH_TOKENS_PER_PASS, SUPERSEDED_PUSH_WINDOW_MS, type DeviceRegistration } from "@erc8426/apple";
+
+import { chooseStore } from "../lib/storeFromEnv";
+import { upstashStore } from "../lib/storeUpstash";
 import { describe, expect, it } from "vitest";
 
-import { redisApplePassStore } from "../lib/kv";
+import { storeContract } from "./storeContract";
 
 /// An in-memory stand-in for the Upstash client, covering exactly the commands
-/// the Redis Apple store uses. Every command is synchronous under the hood and
+/// the app sends. Every command is synchronous under the hood and
 /// multi().exec() runs its queue without yielding, so a transaction is atomic
 /// against the other callers of a test, as MULTI/EXEC is on a server.
+///
+/// It stands where the REST service would be: the Upstash client of the app
+/// (lib/storeUpstash.ts) is built on it, and the list of checks it is held
+/// to (storeContract.ts) is the one the Redis protocol client passes on a
+/// real server.
 class FakeRedis {
   readonly strings = new Map<string, string>();
   readonly sets = new Map<string, Set<string>>();
   readonly lists = new Map<string, string[]>();
   readonly zsets = new Map<string, Map<string, number>>();
+  /// When a string key expires, by this process's clock.
+  readonly expires = new Map<string, number>();
 
   // Synchronous core.
-  private set_(k: string, v: unknown, opts?: { nx?: boolean }): "OK" | null {
+  private sweep_(k: string): void {
+    const at = this.expires.get(k);
+    if (at !== undefined && Date.now() >= at) {
+      this.expires.delete(k);
+      this.strings.delete(k);
+    }
+  }
+  private set_(k: string, v: unknown, opts?: { nx?: boolean; ex?: number }): "OK" | null {
+    this.sweep_(k);
     if (opts?.nx && this.strings.has(k)) return null;
     this.strings.set(k, String(v));
+    if (opts?.ex) this.expires.set(k, Date.now() + opts.ex * 1000);
+    else this.expires.delete(k);
     return "OK";
   }
   private del_(...keys: string[]): number {
     let n = 0;
-    for (const k of keys) for (const m of [this.strings, this.sets, this.lists, this.zsets]) if (m.delete(k)) n += 1;
+    for (const k of keys) {
+      this.sweep_(k);
+      this.expires.delete(k);
+      for (const m of [this.strings, this.sets, this.lists, this.zsets]) if (m.delete(k)) n += 1;
+    }
     return n;
   }
   private sadd_(k: string, ...members: string[]): number {
@@ -93,10 +116,33 @@ class FakeRedis {
 
   // The async surface kv.ts calls.
   async get(k: string): Promise<string | null> {
+    this.sweep_(k);
     return this.strings.get(k) ?? null;
   }
-  async set(k: string, v: unknown, opts?: { nx?: boolean }): Promise<"OK" | null> {
+  async set(k: string, v: unknown, opts?: { nx?: boolean; ex?: number }): Promise<"OK" | null> {
     return this.set_(k, v, opts);
+  }
+  async getdel(k: string): Promise<string | null> {
+    this.sweep_(k);
+    const v = this.strings.get(k) ?? null;
+    this.strings.delete(k);
+    this.expires.delete(k);
+    return v;
+  }
+  async incr(k: string): Promise<number> {
+    this.sweep_(k);
+    const n = Number(this.strings.get(k) ?? "0") + 1;
+    this.strings.set(k, String(n));
+    return n;
+  }
+  async expire(k: string, seconds: number): Promise<number> {
+    this.sweep_(k);
+    if (!this.strings.has(k)) return 0;
+    this.expires.set(k, Date.now() + seconds * 1000);
+    return 1;
+  }
+  async ping(): Promise<string> {
+    return "PONG";
   }
   async del(...keys: string[]): Promise<number> {
     return this.del_(...keys);
@@ -146,9 +192,14 @@ class FakeRedis {
     const hi = bound(max, Infinity);
     return entries.filter(([, score]) => score >= lo && score <= hi).map(([m]) => m);
   }
-  /// The only script the store runs is CLAIM_SLOT; it is emulated here, atomically.
-  async eval(script: string, keys: string[], args: string[]): Promise<string> {
-    if (!script.includes("RPUSH")) throw new Error("fake eval knows CLAIM_SLOT only");
+  /// The two scripts the app runs, emulated here, atomically: CLAIM_SLOT
+  /// (the Apple device slots) and the lock's release of its own lease.
+  async eval(script: string, keys: string[], args: string[]): Promise<string | number> {
+    if (script.includes("redis.call('get', KEYS[1]) == ARGV[1]")) {
+      this.sweep_(keys[0]!);
+      return this.strings.get(keys[0]!) === args[0] ? this.del_(keys[0]!) : 0;
+    }
+    if (!script.includes("RPUSH")) throw new Error("fake eval knows CLAIM_SLOT and the lock release only");
     const [live] = keys as [string];
     const [device, cap, needsSlot] = args as [string, string, string];
     const l = this.lists.get(live) ?? [];
@@ -174,202 +225,35 @@ class FakeRedis {
   }
 }
 
-const PASS_TYPE = "pass.example.test";
-const PREFIX = "t:";
-const tok = (i: number) => i.toString(16).padStart(64, "0");
-const reg = (device: string, pushToken: string, serial = "one"): DeviceRegistration => ({ deviceLibraryIdentifier: device, passTypeIdentifier: PASS_TYPE, serial, pushToken });
+const RUN = "t:";
+const fake = new FakeRedis();
+const store = upstashStore(fake as unknown as Redis);
 
-function setup() {
-  const redis = new FakeRedis();
-  const store = redisApplePassStore(redis as unknown as Redis, PREFIX);
-  const liveList = (serial = "one") => redis.lists.get(`${PREFIX}apple:recent:${PASS_TYPE}:${serial}`) ?? [];
-  const perSerialTokens = (serial = "one") => [...(redis.sets.get(`${PREFIX}apple:serial:${PASS_TYPE}:${serial}`) ?? [])];
-  const supersededScore = (device: string, serial = "one") => redis.zsets.get(`${PREFIX}apple:superseded:${PASS_TYPE}:${serial}`)?.get(device) ?? null;
-  /// Write a registration the way the 0.2.0 store did: the row, the per-device
-  /// serial set, the per-serial token set and the per-token index. No live
-  /// list, no superseded set.
-  const seedLegacy = (device: string, pushToken: string, serial = "one") => {
-    const key = `${PREFIX}apple:reg:${device}:${PASS_TYPE}:${serial}`;
-    redis.strings.set(key, JSON.stringify(reg(device, pushToken, serial)));
-    redis.sets.set(`${PREFIX}apple:device:${device}:${PASS_TYPE}`, new Set([...(redis.sets.get(`${PREFIX}apple:device:${device}:${PASS_TYPE}`) ?? []), serial]));
-    const s = redis.sets.get(`${PREFIX}apple:serial:${PASS_TYPE}:${serial}`) ?? new Set<string>();
-    s.add(pushToken);
-    redis.sets.set(`${PREFIX}apple:serial:${PASS_TYPE}:${serial}`, s);
-    redis.sets.set(`${PREFIX}apple:token:${pushToken}`, new Set([key]));
-  };
-  const fill = async (n = MAX_REGISTRATIONS_PER_PASS, serial = "one") => {
-    for (let i = 0; i < n; i++) expect(await store.register(reg(`dev${i}`, tok(i), serial))).toBe(true);
-  };
-  return { redis, store, liveList, perSerialTokens, supersededScore, seedLegacy, fill };
-}
+storeContract("Upstash client on the in-memory stand in", () => store, RUN);
 
-async function atLaterTime<T>(offsetMs: number, fn: () => Promise<T>): Promise<T> {
-  const realNow = Date.now;
-  Date.now = () => realNow() + offsetMs;
-  try {
-    return await fn();
-  } finally {
-    Date.now = realNow;
-  }
-}
-
-describe("redisApplePassStore (Upstash fake)", () => {
-  it("refuses a newcomer at the cap and evicts nobody", async () => {
-    const { store, fill, liveList } = setup();
-    await fill();
-    expect(await store.register(reg("intruder", tok(100)))).toBe("full");
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    const pushed = await store.pushTokensForSerial(PASS_TYPE, "one");
-    expect(pushed).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    expect(pushed).toContain(tok(0));
-    expect(pushed).not.toContain(tok(100));
-    // The refused device left nothing behind.
-    expect(await store.serialsForDevice("intruder", PASS_TYPE)).toEqual([]);
-    // Another serial is capped on its own.
-    expect(await store.register(reg("b0", tok(500), "two"))).toBe(true);
-    expect(await store.pushTokensForSerial(PASS_TYPE, "two")).toEqual([tok(500)]);
+describe("which store the environment asks for", () => {
+  const rest = { UPSTASH_REDIS_REST_URL: "https://example.upstash.io", UPSTASH_REDIS_REST_TOKEN: "t" };
+  it("none configured: memory", () => {
+    expect(chooseStore({})).toEqual({ kind: "memory" });
+    expect(chooseStore({ REDIS_URL: "  " })).toEqual({ kind: "memory" });
+    // Half of a pair is not a store.
+    expect(chooseStore({ UPSTASH_REDIS_REST_URL: "https://example.upstash.io" })).toEqual({ kind: "memory" });
   });
-
-  it("a live device re-registering at the cap keeps its slot and rotates its token", async () => {
-    const { store, fill, liveList, perSerialTokens } = setup();
-    await fill();
-    expect(await store.register(reg("dev3", tok(900)))).toBe(false);
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    expect(liveList().filter((d) => d === "dev3")).toHaveLength(1);
-    const pushed = await store.pushTokensForSerial(PASS_TYPE, "one");
-    expect(pushed).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    expect(pushed).toContain(tok(900));
-    expect(pushed).not.toContain(tok(3));
-    // The per-serial token set follows the token (A6).
-    expect(perSerialTokens()).toContain(tok(900));
-    expect(perSerialTokens()).not.toContain(tok(3));
-    await store.unregister("dev3", PASS_TYPE, "one");
-    expect(perSerialTokens()).not.toContain(tok(900));
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS - 1);
+  it("the Upstash REST names, either pair", () => {
+    expect(chooseStore(rest)).toEqual({ kind: "upstash", ignoredRedisUrl: false });
+    expect(chooseStore({ KV_REST_API_URL: "https://example.upstash.io", KV_REST_API_TOKEN: "t" })).toEqual({ kind: "upstash", ignoredRedisUrl: false });
   });
-
-  it("supersede frees the slots; superseded devices stay listed and pushed within the window, not after", async () => {
-    const { store, fill, liveList } = setup();
-    await fill();
-    expect(await store.register(reg("new0", tok(50)))).toBe("full");
-    await store.supersede(PASS_TYPE, "one");
-    expect(liveList()).toEqual([]);
-    expect(await store.register(reg("new0", tok(50)))).toBe(true);
-    expect(await store.serialsForDevice("dev0", PASS_TYPE)).toEqual(["one"]);
-    const pushed = await store.pushTokensForSerial(PASS_TYPE, "one");
-    expect(pushed).toContain(tok(0));
-    expect(pushed).toContain(tok(50));
-    expect(pushed.at(-1)).toBe(tok(50));
-    expect(pushed.length).toBeLessThanOrEqual(MAX_PUSH_TOKENS_PER_PASS);
-    // A superseded device that adds the current pass rejoins the live set.
-    expect(await store.register(reg("dev0", tok(60)))).toBe(false);
-    expect(liveList()).toEqual(["new0", "dev0"]);
-    // Past the window the superseded rows stop receiving pushes but still answer the list call.
-    await atLaterTime(SUPERSEDED_PUSH_WINDOW_MS + 1000, async () => {
-      const later = await store.pushTokensForSerial(PASS_TYPE, "one");
-      expect(later.sort()).toEqual([tok(50), tok(60)].sort());
-      expect(await store.serialsForDevice("dev1", PASS_TYPE)).toEqual(["one"]);
-    });
-    // supersede on an empty live list is a no-op.
-    await store.supersede(PASS_TYPE, "nothing");
+  it("REDIS_URL alone: the Redis protocol, with or without TLS", () => {
+    expect(chooseStore({ REDIS_URL: "redis://127.0.0.1:6379" })).toEqual({ kind: "redis", url: "redis://127.0.0.1:6379" });
+    expect(chooseStore({ REDIS_URL: "rediss://default:secret@store.example:6380/0" })).toEqual({ kind: "redis", url: "rediss://default:secret@store.example:6380/0" });
   });
-
-  it("a legacy (0.2.0-shaped) registration keeps receiving pushes and keeps its slot on re-register", async () => {
-    const { store, seedLegacy, liveList, perSerialTokens } = setup();
-    seedLegacy("old0", tok(0));
-    seedLegacy("old1", tok(1));
-    // No live list, no superseded set: the tokens still come from the per-serial set.
-    expect(liveList()).toEqual([]);
-    expect((await store.pushTokensForSerial(PASS_TYPE, "one")).sort()).toEqual([tok(0), tok(1)].sort());
-    expect(await store.serialsForDevice("old0", PASS_TYPE)).toEqual(["one"]);
-    // Newcomers fill the cap next to the legacy rows.
-    for (let i = 0; i < MAX_REGISTRATIONS_PER_PASS; i++) expect(await store.register(reg(`new${i}`, tok(100 + i)))).toBe(true);
-    expect(await store.register(reg("intruder", tok(999)))).toBe("full");
-    // A legacy device re-registering at the cap is not refused: it joins the live list.
-    expect(await store.register(reg("old0", tok(10)))).toBe(false);
-    expect(liveList()).toContain("old0");
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS + 1);
-    // And it counts once, with its new token; the one still untouched keeps its old token.
-    const pushed = await store.pushTokensForSerial(PASS_TYPE, "one");
-    expect(pushed.filter((t) => t === tok(10))).toHaveLength(1);
-    expect(pushed).not.toContain(tok(0));
-    expect(pushed).toContain(tok(1));
-    expect(pushed).toHaveLength(MAX_REGISTRATIONS_PER_PASS + 2);
-    expect(perSerialTokens()).not.toContain(tok(0));
-    // Re-registering again is the ordinary live path.
-    expect(await store.register(reg("old0", tok(11)))).toBe(false);
-    expect(liveList().filter((d) => d === "old0")).toHaveLength(1);
-    // An APNs 410 for a legacy token removes the legacy row like any other.
-    await store.removePushToken(tok(1));
-    expect(await store.pushTokensForSerial(PASS_TYPE, "one")).not.toContain(tok(1));
-    expect(await store.serialsForDevice("old1", PASS_TYPE)).toEqual([]);
+  it("both: the REST names win, and it says REDIS_URL was passed over", () => {
+    expect(chooseStore({ ...rest, REDIS_URL: "redis://127.0.0.1:6379" })).toEqual({ kind: "upstash", ignoredRedisUrl: true });
+    expect(chooseStore({ KV_REST_API_URL: "https://example.upstash.io", KV_REST_API_TOKEN: "t", REDIS_URL: "rediss://x.example:6379" })).toEqual({ kind: "upstash", ignoredRedisUrl: true });
   });
-
-  it("a superseded device past the push window is not revived through the legacy path", async () => {
-    const { store, fill } = setup();
-    await fill(2);
-    await store.supersede(PASS_TYPE, "one");
-    await atLaterTime(SUPERSEDED_PUSH_WINDOW_MS + 1000, async () => {
-      expect(await store.pushTokensForSerial(PASS_TYPE, "one")).toEqual([]);
-    });
-  });
-
-  it("a superseded device that loses the race for the last slot stays superseded, nothing deleted (A4)", async () => {
-    const { store, fill, liveList, supersededScore, perSerialTokens } = setup();
-    await fill(2);
-    await atLaterTime(-60_000, () => store.supersede(PASS_TYPE, "one"));
-    const oldScore = supersededScore("dev1");
-    expect(oldScore).not.toBeNull();
-    // Nine newcomers, one slot left; the two superseded devices race for it.
-    for (let i = 0; i < MAX_REGISTRATIONS_PER_PASS - 1; i++) expect(await store.register(reg(`new${i}`, tok(100 + i)))).toBe(true);
-    const [a, b] = await Promise.all([store.register(reg("dev0", tok(70))), store.register(reg("dev1", tok(71)))]);
-    expect([a, b].filter((x) => x === "full")).toHaveLength(1);
-    expect([a, b].filter((x) => x === false)).toHaveLength(1);
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    const loser = a === "full" ? "dev0" : "dev1";
-    const loserOld = loser === "dev0" ? tok(0) : tok(1);
-    const loserNew = loser === "dev0" ? tok(70) : tok(71);
-    // Untouched: still superseded with its old score and old token, still listed, still pushed.
-    expect(liveList()).not.toContain(loser);
-    expect(supersededScore(loser)).toBe(oldScore);
-    expect(await store.serialsForDevice(loser, PASS_TYPE)).toEqual(["one"]);
-    const pushed = await store.pushTokensForSerial(PASS_TYPE, "one");
-    expect(pushed).toContain(loserOld);
-    expect(pushed).not.toContain(loserNew);
-    expect(perSerialTokens()).toContain(loserOld);
-    expect(perSerialTokens()).not.toContain(loserNew);
-    // It is still refused while the pass is full, and admitted once a slot frees.
-    expect(await store.register(reg(loser, loserNew))).toBe("full");
-    await store.unregister("new0", PASS_TYPE, "one");
-    expect(await store.register(reg(loser, loserNew))).toBe(false);
-    expect(supersededScore(loser)).toBeNull();
-  });
-
-  it("a double-register of the same new device lands once in the live list (A5)", async () => {
-    const { store, liveList } = setup();
-    const results = await Promise.all([store.register(reg("twin", tok(1))), store.register(reg("twin", tok(1))), store.register(reg("twin", tok(1)))]);
-    expect(results.filter((r) => r === true)).toHaveLength(1);
-    expect(results.filter((r) => r === false)).toHaveLength(2);
-    expect(liveList()).toEqual(["twin"]);
-    expect(await store.pushTokensForSerial(PASS_TYPE, "one")).toEqual([tok(1)]);
-    // A twin at the cap: one is refused, the other is kept exactly once.
-    for (let i = 0; i < MAX_REGISTRATIONS_PER_PASS - 2; i++) expect(await store.register(reg(`d${i}`, tok(10 + i)))).toBe(true);
-    const race = await Promise.all([store.register(reg("last", tok(90))), store.register(reg("last", tok(90))), store.register(reg("other", tok(91)))]);
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    expect(liveList().filter((d) => d === "last")).toHaveLength(1);
-    expect(race.filter((r) => r === "full")).toHaveLength(1);
-    expect(liveList()).not.toContain("other");
-    expect(await store.serialsForDevice("other", PASS_TYPE)).toEqual([]);
-  });
-
-  it("concurrent newcomers never exceed the cap", async () => {
-    const { store, liveList } = setup();
-    const results = await Promise.all(Array.from({ length: MAX_REGISTRATIONS_PER_PASS + 5 }, (_, i) => store.register(reg(`c${i}`, tok(i)))));
-    expect(results.filter((r) => r === "full")).toHaveLength(5);
-    expect(liveList()).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    expect(await store.pushTokensForSerial(PASS_TYPE, "one")).toHaveLength(MAX_REGISTRATIONS_PER_PASS);
-    for (const d of liveList()) expect(await store.serialsForDevice(d, PASS_TYPE)).toEqual(["one"]);
-    const refused = Array.from({ length: MAX_REGISTRATIONS_PER_PASS + 5 }, (_, i) => `c${i}`).filter((d) => !liveList().includes(d));
-    for (const d of refused) expect(await store.serialsForDevice(d, PASS_TYPE)).toEqual([]);
+  it("a REDIS_URL that is not a Redis URL is refused, not guessed at", () => {
+    expect(chooseStore({ REDIS_URL: "https://example.upstash.io" }).kind).toBe("invalid");
+    expect(chooseStore({ REDIS_URL: "127.0.0.1:6379" }).kind).toBe("invalid");
+    expect(chooseStore({ REDIS_URL: "not a url" }).kind).toBe("invalid");
   });
 });

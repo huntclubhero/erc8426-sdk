@@ -8,13 +8,17 @@ import { solidPng } from "./png";
 /// only the PassKit web service is mounted separately (app/apple route).
 /// Apple calls that service only over public https, so on localhost passes
 /// install but do not auto-update.
-let provider: AppleFormatProvider | undefined;
+///
+/// Kept on globalThis, like the runtimes: the timer that starts the issuers
+/// on a long-running host (instrumentation.ts) and the /apple route can be
+/// separate bundles, and the route must find the provider the timer made.
+const g = globalThis as unknown as { __erc8426AppleProvider?: AppleFormatProvider };
 
 /// `store` is shared (Redis) on serverless hosts, where device registrations
 /// must outlive the instance that received them.
 export function appleProvider(config: ServerConfig, shared?: ApplePassStore): AppleFormatProvider {
   const apple = config.apple!;
-  if (provider) return provider;
+  if (g.__erc8426AppleProvider) return g.__erc8426AppleProvider;
   const store = shared ?? new MemoryApplePassStore();
   const certificates = {
     signerCert: apple.signerCert,
@@ -29,7 +33,7 @@ export function appleProvider(config: ServerConfig, shared?: ApplePassStore): Ap
         store,
       })
     : undefined;
-  provider = appleFormatProvider({
+  const provider = appleFormatProvider({
     passTypeIdentifier: apple.passTypeIdentifier,
     teamIdentifier: apple.teamIdentifier,
     certificates,
@@ -53,9 +57,10 @@ export function appleProvider(config: ServerConfig, shared?: ApplePassStore): Ap
       logo: { data: solidPng(160, 50, "#1f4e79"), data2x: solidPng(320, 100, "#1f4e79") },
     },
   });
+  g.__erc8426AppleProvider = provider;
   return provider;
 }
 
 export function appleWebService(): AppleFormatProvider | undefined {
-  return provider;
+  return g.__erc8426AppleProvider;
 }

@@ -1,9 +1,11 @@
+import { callerAddress, proxyTrustFromEnv } from "./caller";
 import { underLimit } from "./kv";
 import type { Runtime } from "./server";
 
-/// The caller's IP as the host reports it. Only used to bucket rate limits.
+/// The caller's address as the proxy in front reports it (lib/caller.ts),
+/// or "unknown" where no proxy is believed. Only used to bucket rate limits.
 export function clientIp(request: Request): string {
-  return (request.headers.get("x-real-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0] ?? "unknown").trim();
+  return callerAddress(request, proxyTrustFromEnv()) ?? "unknown";
 }
 
 /// Daily caps for routes that spend the operator's gas. Without a shared
