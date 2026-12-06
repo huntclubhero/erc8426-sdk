@@ -138,7 +138,13 @@ step(before.pass?.serial === undefined, "the public state does not give out the 
 await write("safeTransferFrom", [alice.address, AWAY, id, 1n, "0x"]);
 await until(async () => (await balance()) === 0n, 30_000);
 const went = await check();
-step(went.res.ok && went.body.dark === true, "A holds none: the issuer read the balance and took the pass dark", JSON.stringify(went.body));
+// Where the chain watchers run (any long-running host), the watcher may
+// read the balance before this request does: the pass is then dark already.
+step(
+  went.res.ok && (went.body.dark === true || went.body.pass?.dark === true),
+  "A holds none: the issuer read the balance and took the pass dark",
+  went.body.dark === true ? "on this read" : went.body.pass?.dark === true ? "the chain watcher read it first" : JSON.stringify(went.body),
+);
 const darkState = await state();
 step(Boolean(darkState.pass) && darkState.pass.dark === true, "the pass is dark, and still on record (it was not retired)");
 const oldDownload = await preview(first.manifest);
@@ -152,7 +158,11 @@ step(again.res.ok && again.body.dark === false && again.body.revived === false &
 await write("claim", [id, 1n]);
 await until(async () => (await balance()) === 1n, 30_000);
 const back = await check();
-step(back.res.ok && back.body.revived === true, "A holds again: the issuer brought the pass back", JSON.stringify(back.body));
+step(
+  back.res.ok && (back.body.revived === true || back.body.pass?.dark === false),
+  "A holds again: the issuer brought the pass back",
+  back.body.revived === true ? "on this read" : back.body.pass?.dark === false ? "the chain watcher read it first" : JSON.stringify(back.body),
+);
 const second = await passes.getManifest(token, { signer: alice });
 const revived = await preview(second.manifest);
 step(revived.status === 200 && fieldOf(revived.content, "status") === "Active", "the pass is live again", `status ${revived.content ? fieldOf(revived.content, "status") : revived.status}`);

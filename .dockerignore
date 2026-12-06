@@ -1,0 +1,18 @@
+# For examples/next-app/Dockerfile, which is built from the repository root.
+# Nothing local reaches the image: no installed modules, no build output,
+# and above all no settings file (.env.local holds the operator key).
+.git
+.github
+**/node_modules
+**/.next
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.p12
+**/*.tsbuildinfo
+coverage
+packages/contracts/out
+packages/contracts/cache
+packages/contracts/lib

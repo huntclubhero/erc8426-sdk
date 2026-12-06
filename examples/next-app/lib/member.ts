@@ -5,11 +5,13 @@ import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type Apple
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
 import type { EditionEnv } from "./config";
-import { redisApplePassStore, redisGoogleObjectStore, upstashKv } from "./kv";
+import { issuerClientKey } from "./caller";
+import { redisApplePassStore, redisGoogleObjectStore, storeKv } from "./kv";
 import { shortHex } from "./pet";
 import { solidPng } from "./png";
 import { previewProvider } from "./previewProvider";
 import { getRuntime, owedAtStart, type Runtime } from "./server";
+import { onShutdown } from "./shutdown";
 
 /// The member pass: the "go dark and come back" case of the ERC-1155 binding
 /// draft, as a third issuer in the same app (its own contract, its own path
@@ -193,17 +195,17 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
     lostEntitlement: "dark",
     publicClient,
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
-    ...(redis ? { stores: kvStores(upstashKv(redis), { chainId: config.chainId, contract: member.contract, prefix: `${prefix}issuer:` }) } : {}),
+    ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: member.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {
-      ...(redis ? { limiter: kvRateLimiter(upstashKv(redis), { prefix: `${prefix}rl:` }) } : {}),
-      ...(process.env.VERCEL ? { trustProxy: "vercel" as const } : {}),
+      ...(redis ? { limiter: kvRateLimiter(storeKv(redis), { prefix: `${prefix}rl:` }) } : {}),
+      clientKey: issuerClientKey(),
     },
     providers,
     render,
   });
 
   if (config.watchers) {
-    watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 });
+    onShutdown(watchTransfers1155({ client: publicClient, issuer, pollingInterval: 1_000 }));
     owedAtStart(issuer);
   }
 

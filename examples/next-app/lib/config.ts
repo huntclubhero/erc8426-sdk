@@ -1,5 +1,7 @@
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 
+import { isLongRunning } from "./host";
+
 /// Server configuration, read from the environment at request time so one
 /// build runs against any chain. `pnpm chain` writes these for local mode;
 /// see .env.example for testnet and real wallet mode.
@@ -250,7 +252,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
       mintEnabled: env.MINT_API !== "off",
       mintLimitPerIp: positiveInt(env.MINT_LIMIT_PER_IP, 5),
       mintLimitPerDay: positiveInt(env.MINT_LIMIT_PER_DAY, 500),
-      watchers: env.CHAIN_WATCHERS ? env.CHAIN_WATCHERS !== "off" : !env.VERCEL,
+      watchers: isLongRunning(env),
       networkLabel: env.NETWORK_LABEL || (chainId === ANVIL_CHAIN_ID ? "Local chain" : `Testnet ${chainId}`),
       apple: appleEnv(env),
       google: googleEnv(env),
