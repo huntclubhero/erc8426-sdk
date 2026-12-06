@@ -1661,6 +1661,190 @@ describe("the rate per pass: the digest names only what was delivered", () => {
     expect(pushed(notified)).toHaveLength(3);
   });
 
+  it("bounds hung push inputs within the render budget, then recovers the comparison", async () => {
+    const notified: Notified[] = [];
+    const [google] = fakeProviders(notified) as [IssuerProvider];
+    const shown: Shown = { state: "a", renders: [] };
+    let renderDelay = 0;
+    let hanging = false;
+    let entered = false;
+    let rejectInputs = () => {};
+    const h = {
+      ...buildHarness({
+        updateRate: { timeoutSeconds: 1 },
+        render: async (ctx) => {
+          const content = rendering(shown)(ctx);
+          if (renderDelay) await new Promise((resolve) => setTimeout(resolve, renderDelay));
+          return content;
+        },
+        providers: [{
+          ...google,
+          pushInputs: () => {
+            if (!hanging) return "template";
+            entered = true;
+            return new Promise<unknown>((_, reject) => {
+              rejectInputs = () => reject(new Error("late template failure"));
+            });
+          },
+        }],
+      }),
+      shown,
+    };
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeDefined();
+    await pass(h, INTERVAL_MS);
+
+    shown.state = "b";
+    renderDelay = 600;
+    hanging = true;
+    let done = false;
+    const update = h.issuer.onPassUpdate(TOKEN_ID).then(() => (done = true));
+    await eventually(() => shown.renders.length === 3);
+    await advance(h, 600);
+    expect(entered).toBe(true);
+    await advance(h, 399);
+    expect(done).toBe(false);
+    await advance(h, 1);
+    expect(done).toBe(true);
+    await update;
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+    const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
+    expect([record.pushedDigest, record.pushedAt]).toEqual([undefined, undefined]);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+    expect(h.errors).toEqual([]);
+
+    // A hook that fails after its deadline causes no late write or push.
+    hanging = false;
+    renderDelay = 0;
+    rejectInputs();
+    await settle();
+    expect(pushed(notified)).toHaveLength(2);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+
+    await pass(h, INTERVAL_MS);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeDefined();
+    await pass(h, INTERVAL_MS);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b", "b"]);
+  });
+
+  it("starts no push inputs when a render returns after its timeout", async () => {
+    const notified: Notified[] = [];
+    const [google] = fakeProviders(notified) as [IssuerProvider];
+    const shown: Shown = { state: "a", renders: [] };
+    let delayNext = false;
+    let inputs = 0;
+    const h = {
+      ...buildHarness({
+        updateRate: { timeoutSeconds: 1 },
+        providers: [{ ...google, pushInputs: () => ++inputs }],
+        render: async (ctx) => {
+          const content = rendering(shown)(ctx);
+          if (delayNext) {
+            delayNext = false;
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+          return content;
+        },
+      }),
+      shown,
+    };
+    await issuePassTo(h, newSigner());
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    await pass(h, INTERVAL_MS);
+    shown.state = "b";
+    delayNext = true;
+    const before = inputs;
+    const update = h.issuer.onPassUpdate(TOKEN_ID);
+    await eventually(() => !delayNext);
+    await advance(h, 1000);
+    await update;
+    expect(h.errors.map(String)).toEqual(["Error: the render did not settle within 1 s"]);
+    await advance(h, 500);
+    expect(inputs).toBe(before);
+    expect(pushed(notified).map(stateOf)).toEqual(["a"]);
+    expect((await owedMarks(h.issuer.stores)).map(triesOf)).toEqual([1]);
+    await pass(h, INTERVAL_MS);
+    await eventually(() => pushed(notified).length === 2);
+    expect(pushed(notified).map(stateOf)).toEqual(["a", "b"]);
+    expect(await owedMarks(h.issuer.stores)).toEqual([]);
+  });
+
+  it("a sweep continues to the next pass after push inputs never settle", async () => {
+    const notified: Notified[] = [];
+    const [google] = fakeProviders(notified) as [IssuerProvider];
+    let hanging = false;
+    let entered = false;
+    const h = harness({
+      updateRate: { timeoutSeconds: 1 },
+      providers: [{ ...google, pushInputs: (ctx) => {
+        if (!hanging || ctx.token.tokenId !== TOKEN_ID) return "template";
+        entered = true;
+        return new Promise(() => {});
+      } }],
+    });
+    const other = String(BigInt(TOKEN_ID) + 1n);
+    await issuePassTo(h, newSigner());
+    await issuePassTo(h, newSigner(), other);
+    await h.issuer.onPassUpdate(TOKEN_ID, other);
+    h.shown.state = "b";
+    h.clock.advance(1000);
+    await h.issuer.onPassUpdate(TOKEN_ID, other);
+    h.clock.advance(INTERVAL_MS);
+    hanging = true;
+    notified.length = 0;
+    const order = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      let done = false;
+      const sweep = h.issuer.sendOwed().then((summary) => { done = true; return summary; });
+      await eventually(() => entered);
+      await advance(h, 999);
+      expect(done).toBe(false);
+      await advance(h, 1);
+      expect(done).toBe(true);
+      expect(await sweep).toEqual({ made: 2, left: 0 });
+      expect(notified.map((n) => n.ctx.token.tokenId)).toEqual([TOKEN_ID, other]);
+      expect(await h.issuer.stores.passes.owed!()).toEqual([]);
+      await pass(h, INTERVAL_MS);
+    } finally {
+      order.mockRestore();
+    }
+  });
+
+  it.each(["manifest", "pass file"])("a %s request completes when push inputs never settle", async (kind) => {
+    const notified: Notified[] = [];
+    let hanging = false;
+    let entered = false;
+    const h = harness({
+      updateRate: { timeoutSeconds: 1 },
+      providers: fakeProviders(notified).map((p) => ({ ...p, pushInputs: () => {
+        if (!hanging) return "template";
+        entered = true;
+        return new Promise(() => {});
+      } })),
+    });
+    const owner = newSigner();
+    await issuePassTo(h, owner);
+    const { body } = await claim(h, owner);
+    await h.issuer.onPassUpdate(TOKEN_ID);
+    expect((await h.issuer.stores.passes.get(TOKEN_ID))!.pushedDigest).toBeDefined();
+    hanging = true;
+    let done = false;
+    const request = (kind === "manifest" ? claim(h, owner).then(({ res }) => res) : h.get(body.formats.apple))
+      .then((res) => { done = true; return res; });
+    await eventually(() => entered);
+    await advance(h, 999);
+    expect(done).toBe(false);
+    await advance(h, 1);
+    expect(done).toBe(true);
+    expect((await request).status).toBe(200);
+    const record = (await h.issuer.stores.passes.get(TOKEN_ID))!;
+    expect([record.pushedDigest, record.pushedAt]).toEqual([undefined, undefined]);
+    expect(pushed(notified)).toHaveLength(1);
+  });
+
   it("compares image bytes: a change in an image given as bytes is pushed, and the bytes are never written out as text", async () => {
     let pixel = 1;
     // A megabyte of image, as a Uint8Array and as a Node Buffer.

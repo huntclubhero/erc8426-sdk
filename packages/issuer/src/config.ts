@@ -276,6 +276,8 @@ export interface UpdateRateConfig {
   ///  so a call that never answers holds neither its pass nor the passes
   ///  behind it. Raise it where a render is slower than that (art made on
   ///  demand): a render that is always given up never updates its pass.
+  ///  Provider `pushInputs` shares the render's budget. If only those inputs
+  ///  time out, the rendered content is pushed without comparison instead.
   timeoutSeconds?: number;
 }
 

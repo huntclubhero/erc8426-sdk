@@ -982,6 +982,27 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     return digestOf([ctx.content, inputs]);
   }
 
+  // Provider inputs share the render's budget, so an update still fits in
+  // its read/render/push turn. Once content is ready, a digest that cannot
+  // be obtained only disables comparison: the content can still be pushed.
+  async function renderForUpdate(record: PassRecord, owner: Address): Promise<{ content: PassContent; digest: string | undefined }> {
+    let rendered: PassContent | undefined;
+    let finished = false;
+    try {
+      return await settlesInTime("the render", renderContent(record, owner, false).then(async (content) => {
+        rendered = content;
+        // A render that returned after its deadline starts no more work.
+        const digest = comparing && !finished ? await pushDigest({ token: token(record.tokenId), owner, content }).catch(() => undefined) : undefined;
+        return { content, digest };
+      }));
+    } catch (error) {
+      if (rendered === undefined) throw error;
+      return { content: rendered, digest: undefined };
+    } finally {
+      finished = true;
+    }
+  }
+
   // The owed ledger (`PassStore.owe`). A mark is one of a kind (its last
   // part is random). It names the card it is for, what it is, how many
   // tries at the update have failed, and the Unix second before which it
@@ -1296,17 +1317,17 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       owed.outcome = "failed";
     };
 
-    let content: PassContent;
+    let prepared: { content: PassContent; digest: string | undefined };
     try {
-      content = await settlesInTime("the render", renderContent(record, holder, false));
+      prepared = await renderForUpdate(record, holder);
     } catch (error) {
       onError(error, { operation: "update:render", tokenId: record.tokenId });
       return notMade();
     }
-    const ctx = ctxOf(content);
     // No digest (the comparison is off, or the content cannot be given
     // one): pushed, as every update was before there was a rate.
-    const digest = comparing ? await pushDigest(ctx).catch(() => undefined) : undefined;
+    const { content, digest } = prepared;
+    const ctx = ctxOf(content);
     const push = await inTurn(key, async () => {
       const stored = await stores.passes.get(key);
       if (!live(stored)) return null;
@@ -1398,7 +1419,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     const content = await renderContent(record, owner, false);
     if (!comparing) return content;
     const key = passRecordKey(record);
-    const digest = await pushDigest({ token: token(record.tokenId), owner, content }).catch(() => undefined);
+    const digest = await settlesInTime("the push inputs", pushDigest({ token: token(record.tokenId), owner, content })).catch(() => undefined);
     await inTurn(key, async () => {
       const stored = await stores.passes.get(key);
       if (!stored || stored.serial !== record.serial || stored.pushedDigest === undefined || stored.pushedDigest === digest) return;
