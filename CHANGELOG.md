@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.1 (issuer): a provider's `pushInputs` that never answers
+
+A provider's `pushInputs` hook is asynchronous, and 0.6.0 waited for it with no limit. A hook that never resolved left the pass update waiting for good, stopped the owed sweep at that pass, and left a manifest or pass file request without an answer. Each case was first reproduced by a failing test on 0.6.0 (`packages/issuer/test/update-rate.test.ts`), then fixed.
+
+Only `@erc8426/issuer` changes. Nothing needs a line of code from you.
+
+- `@erc8426/issuer`: collecting a provider's `pushInputs` is bounded by the update's time limit (`updateRate.timeoutSeconds`, 30 seconds by default). For an update it shares the render's budget, so the read, the render and the push keep the time they had.
+- `@erc8426/issuer`: where the content is rendered and only those inputs fail or run out of time, the content is pushed without the comparison and no digest is remembered. The pass gets its update; the next one is compared again.
+- `@erc8426/issuer`: a manifest or pass file request stops waiting for those inputs at the same limit and serves its rendered content.
+- `@erc8426/issuer`: a render that finishes after its limit starts no input hook, and an input hook that fails after its limit causes no second push and no change to the owed ledger.
+
+Not changed: a hook that always runs out of time is not reported through `onError`, so each update and each request of that provider waits the full limit. Keep `pushInputs` quick, and give it a limit of its own where it calls a network.
+
 ## 0.6.0 (every package to 0.6.0, contracts to 0.5.0): a rate per pass
 
 ERC-8426 asks a Pass Issuer to keep the renders and pushes for each pass within a rate it documents, to coalesce signals that arrive faster, never to hold back the update that supersedes, retires or takes dark a pass, and not to push to a pass whose content is unchanged. 0.5.3 did none of it: ten `PassUpdate` signals for one pass at one instant were ten renders and ten pushes for each provider. The issuer now keeps a rate, **on by default**. It was reproduced first (`packages/issuer/test/update-rate.test.ts`), then reviewed cold three times; every point of those reviews was reproduced by a test before it was fixed, and the tests include random schedules of signals over several instances on one slow store (`update-rate.sim.test.ts`).
