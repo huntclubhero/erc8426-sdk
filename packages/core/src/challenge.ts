@@ -62,6 +62,10 @@ export interface ParsedChallenge {
   address: Address;
   uri: string | undefined;
   chainId: number;
+  /// The ERC-4361 `Version`. Always "1" on a parsed challenge: a message
+  ///  with any other version is not a challenge (`parseChallenge` returns
+  ///  null).
+  version: "1";
   nonce: string;
   statement: string | undefined;
   issuedAt: Date | undefined;
@@ -82,8 +86,11 @@ export interface ParsedChallenge {
 export const MAX_CHALLENGE_MESSAGE_CHARS = 4096;
 
 /// Parse an ERC-4361 challenge. Returns null when the message lacks any field
-///  the floor needs (domain, address, chain id, nonce), or exceeds
-///  MAX_CHALLENGE_MESSAGE_CHARS. Callers still compare every field against what
+///  the floor needs (domain, address, chain id, nonce), when its `Version`
+///  is not `1` (ERC-4361 defines no other, and a verifier or a signer that
+///  reads a later version by this one's rules reads it wrong), when one of
+///  its dates (Issued At, Expiration Time, Not Before) is present and does
+///  not parse, or when it exceeds MAX_CHALLENGE_MESSAGE_CHARS. Callers still compare every field against what
 ///  they hold: parsing is not verification.
 export function parseChallenge(message: string): ParsedChallenge | null {
   if (message.length > MAX_CHALLENGE_MESSAGE_CHARS) return null;
@@ -94,6 +101,14 @@ export function parseChallenge(message: string): ParsedChallenge | null {
     return null;
   }
   if (!parsed.domain || !parsed.address || parsed.chainId === undefined || !parsed.nonce) return null;
+  if (parsed.version !== "1") return null;
+  // A date line that does not parse comes back as an Invalid Date, and every
+  // comparison with one is false: a check written as "refuse when expired"
+  // or "refuse when not yet valid" would let it through. A message with a
+  // date that is not a date is not a challenge.
+  for (const date of [parsed.issuedAt, parsed.expirationTime, parsed.notBefore]) {
+    if (date !== undefined && Number.isNaN(date.getTime())) return null;
+  }
   const resources = parsed.resources ?? [];
   // By position, never by search, as the reference verifier reads them: a
   // message that also lists the expected action somewhere else is a proof
@@ -108,6 +123,7 @@ export function parseChallenge(message: string): ParsedChallenge | null {
     address: getAddress(parsed.address),
     uri: parsed.uri,
     chainId: parsed.chainId,
+    version: "1",
     nonce: parsed.nonce,
     statement: parsed.statement,
     issuedAt: parsed.issuedAt,

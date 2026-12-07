@@ -428,6 +428,21 @@ describe("challenge scope", () => {
   it("accepts an in-scope challenge", () => {
     expect(checkChallengeScope(make(), expected).ok).toBe(true);
   });
+  it("strictStatement: refuses a statement that is not the standard one for the scope, and only when asked", () => {
+    const lying = make({ statement: "Sign in to claim your free reward." });
+    // By default the statement is free text for humans and is not relied on.
+    expect(checkChallengeScope(lying, expected).ok).toBe(true);
+    const strict = checkChallengeScope(lying, { ...expected, strictStatement: true });
+    expect(strict.ok).toBe(false);
+    expect(strict).toMatchObject({ code: "binding_mismatch" });
+    // The standard statement passes, and so does it for another action.
+    expect(checkChallengeScope(make(), { ...expected, strictStatement: true }).ok).toBe(true);
+    // A standard statement for ANOTHER action or token is not this scope's.
+    const other = make({ statement: "Authorize the feed action for wallet pass token 9 on issuer.test." });
+    expect(checkChallengeScope(other, { ...expected, strictStatement: true }).ok).toBe(false);
+    const otherToken = make({ statement: "Authorize the acquire action for wallet pass token 10 on issuer.test." });
+    expect(checkChallengeScope(otherToken, { ...expected, strictStatement: true }).ok).toBe(false);
+  });
   it("refuses another account, chain, action, and overlong expiry", () => {
     const other = privateKeyToAccount(generatePrivateKey()).address;
     expect(checkChallengeScope(make({ account: other }), expected)).toMatchObject({ ok: false, code: "binding_mismatch" });
