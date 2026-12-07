@@ -12,7 +12,8 @@
     "build": "pnpm -r --filter \"./packages/**\" --filter \"!@erc8426/contracts\" run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:contracts": "cd packages/contracts && forge test"
+    "test:contracts": "node packages/contracts/scripts/ensure-forge-std.mjs && cd packages/contracts && forge test",
+    "test:viem-floor": "pnpm build && node tests/viem-floor/run.mjs"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
