@@ -58,6 +58,9 @@ export interface WalletPassClientOptions extends GatewayOptions {
   fetch?: typeof fetch;
   /// Longest challenge lifetime the client will agree to sign. Default 3600.
   maxChallengeTtlSeconds?: number;
+  /// Refuse to sign a challenge whose statement is not the standard one
+  ///  for the request (see `ExpectedScope.strictStatement`). Default false.
+  strictChallengeStatement?: boolean;
   /// Extra SIWE domains accepted in challenges, beyond the host the proof is
   ///  sent to. For development setups whose verifier identity is not the
   ///  serving host; leave empty in production.
@@ -542,6 +545,7 @@ export function createWalletPassClient(options: WalletPassClientOptions) {
       account,
       domains: [...domainsForUrl(target.toString()), ...trustedDomains],
       maxTtlSeconds: maxTtlSeconds,
+      ...(options.strictChallengeStatement ? { strictStatement: true } : {}),
     });
     if (!scope.ok) {
       throw new WalletPassClientError(scope.code, `refusing to sign the issuer's challenge: ${scope.detail}`, {

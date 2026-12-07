@@ -181,7 +181,7 @@ const hash = await wallet.deployContract({
 
 ### Setup: forge-std
 
-Tests and the deploy script use forge-std from `lib/forge-std`, which is gitignored. On a fresh clone, from the repository root, run:
+Tests and the deploy script use forge-std from `lib/forge-std`, which is gitignored. `pnpm test:contracts` from the repository root puts it there when it is missing (`scripts/ensure-forge-std.mjs`). To run `forge` directly on a fresh clone, from the repository root, run:
 
 ```sh
 git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std packages/contracts/lib/forge-std

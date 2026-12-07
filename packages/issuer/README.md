@@ -135,7 +135,7 @@ Off unless configured. With no `cors` the issuer sends no `Access-Control` heade
 | Cross-verifier reuse | SIWE `domain` must equal `config.domain`. |
 | Proof for another action or token | Exact binding: chain id, CAIP-19 token and action URN compared with the verifier's own config and with what the nonce was issued for, never with request values. |
 | Acquire proof used as an action, or vice versa | `acquire` and `rotate` are reserved; the action route refuses them and the manifest refuses anything but `acquire`. |
-| Contract accounts | With `publicClient`, signatures verify through `verifyMessage` (ERC-1271 and ERC-6492). |
+| Contract accounts | With `publicClient`, a signature verifies by key recovery first, then by asking a deployed account directly (ERC-1271); only an account with no code goes through the ERC-6492 validator. A check the chain could not answer is 503 `read_failed`, never `signature_invalid`. |
 | Failed read reported as a refusal | Reads throw on failure; the issuer answers 503, and 403 means only "not entitled". |
 | Previous owner's URLs after transfer | Rotation on an observed transfer (`onTransfer`, watcher) or on the new owner's first claim, whichever comes first. The previous pass is pushed as voided. |
 | Leaked URL or pass under an unchanged owner | Rotation on the owner's signed request (a MUST in the capability configuration). It mints a new serial and pushes the old one as voided with no links, so a forwarded .pkpass or shared Google object refreshes into a dead card and never receives the new links. |

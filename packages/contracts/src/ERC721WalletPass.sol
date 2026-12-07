@@ -40,9 +40,10 @@ abstract contract ERC721WalletPass is ERC721, IERC4906, IERC721WalletPass {
     string private _passBaseURI;
 
     /// @notice Emitted when the pass base URI changes.
-    /// @dev Not part of ERC-8426. Changing the base moves the manifest
-    ///  endpoint; it does not by itself change pass content, so no
-    ///  `BatchPassUpdate` is implied.
+    /// @dev Not part of ERC-8426. `_setPassBaseURI` emits it together with
+    ///  `BatchPassUpdate(0, type(uint256).max)`, which is: a Client or an
+    ///  indexer that listens only for the standard's events would otherwise
+    ///  never learn that every `passURI` now answers somewhere else.
     event PassBaseURIUpdated(string newPassBaseURI);
 
     /// @notice Raised when a batch range is inverted. ERC-8426 defines the
@@ -87,10 +88,16 @@ abstract contract ERC721WalletPass is ERC721, IERC4906, IERC721WalletPass {
     }
 
     /// @dev Replace the pass base URI. Gate the external setter in the
-    ///  inheriting contract.
+    ///  inheriting contract. Every token's `passURI` changes with it, so the
+    ///  change is signalled for the whole id space with the standard's own
+    ///  event, `BatchPassUpdate(0, type(uint256).max)`: whoever holds a
+    ///  resolved `passURI` resolves it again. A redundant refresh is
+    ///  harmless. No ERC-4906 `BatchMetadataUpdate` is emitted with it, even
+    ///  when `_mirrorsMetadataUpdates` is true: `tokenURI` did not change.
     function _setPassBaseURI(string memory newPassBaseURI) internal virtual {
         _passBaseURI = newPassBaseURI;
         emit PassBaseURIUpdated(newPassBaseURI);
+        emit BatchPassUpdate(0, type(uint256).max);
     }
 
     /// @dev Signal that pass content for `tokenId` changed. Call it after

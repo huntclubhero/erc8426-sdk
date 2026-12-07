@@ -135,8 +135,11 @@ contract StakingPass is ERC721WalletPass, BoundedAction, Ownable, ReentrancyGuar
     ///  within the CLAIM bound (the pass-reachable path).
     function claim(uint256 receiptId) external nonReentrant returns (uint256 amount) {
         address holder = _requireOwned(receiptId);
-        if (!_isAuthorized(holder, _msgSender(), receiptId)) {
-            _consumeBoundedAction(CLAIM, receiptId, _msgSender(), 0);
+        // An action operator is always held to the CLAIM bound, even when it
+        // is also the owner or approved (see PetPass._care).
+        address caller = _msgSender();
+        if (isActionOperatorFor(caller, CLAIM) || !_isAuthorized(holder, caller, receiptId)) {
+            _consumeBoundedAction(CLAIM, receiptId, caller, 0);
         }
         amount = pendingRewards(receiptId);
         if (amount == 0) revert StakingNothingToClaim();

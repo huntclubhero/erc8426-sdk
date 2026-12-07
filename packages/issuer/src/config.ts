@@ -162,6 +162,23 @@ export interface CapabilityConfig {
   ///  on a user gesture. Defaults to a minimal built-in HTML page for
   ///  browsers and a JSON description otherwise.
   confirmPage?: (ctx: LinkPageContext) => Response | Promise<Response>;
+  /// The address, or addresses, of the relayer that sends capability
+  ///  actions on chain (the operator key `execute` signs with). When set,
+  ///  the issuer reads, before every capability action, whether that address
+  ///  is the owner of the token or approved for it (`ownerOf`,
+  ///  `getApproved`, `isApprovedForAll`; ERC-1155: `isApprovedForAll` of the
+  ///  holder), and refuses the action with 409 `relayer_has_authority` when
+  ///  it is. A relayer with the holder's own authority is no longer held to
+  ///  what an operator may do: on a contract that lets the owner or an
+  ///  approved account act without the action's bound, the bound is gone,
+  ///  and on any ERC-721 the relayer key can now move the token. A bearer
+  ///  link must never act through such a key. The signed path is not
+  ///  refused: there the holder signs for each action. Costs two chain
+  ///  reads per capability action plus one for each address listed (three
+  ///  for one relayer; ERC-1155: one for each address), and needs a chain reader with
+  ///  `getApproved` and `isApprovedForAll` (`publicClient` provides them).
+  ///  A read that cannot be taken is 503 `read_failed`.
+  relayer?: Address | Address[];
 }
 
 /// Rate limits on the anonymous surface. Each endpoint family has one rule

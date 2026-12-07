@@ -88,6 +88,15 @@ export interface PassRecord {
   ///  and after an observed transfer. A proven claim by any other account is
   ///  that account's first claim (Gated acquisition).
   lastIssuedTo: Address | null;
+  /// Only with `contractAccounts.readController`: who controlled
+  ///  `lastIssuedTo` when this pass's URLs were issued to it. Null when the
+  ///  account was read as having no controller other than itself (an
+  ///  externally owned account). Absent on a record issued without the
+  ///  option. A controller read later that differs retires the pass, as a
+  ///  transfer does: the account still holds the token, but another party
+  ///  now acts for it. Removed with the holder (an observed transfer, a
+  ///  burn) and replaced by a claim.
+  controller?: Address | null;
   /// Capability action name to the SEED of its current link. The token in
   ///  the holder's URL is derived from the seed with `linkSecret` and is
   ///  never stored, so a read of this record yields no link.

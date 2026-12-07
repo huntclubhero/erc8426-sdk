@@ -22,6 +22,7 @@ import {
 import { authorize as runFloor, type AuthorizeInput, type AuthorizeResult } from "./authorize.js";
 import { LinkKeyring, ephemeralLinkSecret, isLinkTokenShape, linkDigest, newLinkSeed, newMarkId, newSerial } from "./capability.js";
 import { publicClientChainReader, type ChainReader, type ReadBlockTag, type ReadContractClient } from "./chain.js";
+import { sameController, type ContractAccountsConfig } from "./controller.js";
 import { IssuerConfigError, isKnownMainnet, resolveConfig, resolveEnvironment, type IssuerConfig, type ResolvedIssuerConfig } from "./config.js";
 import { checkEntitlement, minimumBalance, ownerOnly, type EntitlementPolicy, type EntitlementResult } from "./entitlement.js";
 import { IssuerError } from "./errors.js";
@@ -119,6 +120,11 @@ export interface CreateIssuerOptions extends IssuerConfig {
   verifier?: SignatureVerifier;
   /// Default `ownerOnly()`.
   entitlement?: EntitlementPolicy;
+  /// Contract accounts whose controller can change while the account goes
+  ///  on holding the token (an ERC-6551 token bound account whose bound
+  ///  token is sold, a multi-owner account whose owners are swapped). Off by
+  ///  default. See `ContractAccountsConfig`.
+  contractAccounts?: ContractAccountsConfig;
   /// The manifest's OPTIONAL `issuer` member: who signs the passes of each
   ///  format (`apple`: `teamIdentifier` and `passTypeIdentifier`; `google`:
   ///  `issuerId`). Sent in every manifest when set. REQUIRED when the
@@ -299,10 +305,17 @@ export interface IssuerInternals {
   ownerAtHead(tokenId: string): Promise<{ owner: Address | null; block?: bigint }>;
   /// `block`: the block the claim was admitted at, which dates the pass.
   ///  Absent when the reader cannot name a block.
-  recordIssuance(tokenId: string, account: Address, block?: bigint): Promise<PassRecord>;
+  ///  `proof`: set for a claim admitted on a verified proof (the gated
+  ///  manifest), with whether the account's own key signed it. Absent in the
+  ///  public configuration, where no account proves anything.
+  recordIssuance(tokenId: string, account: Address, block?: bigint, proof?: { ownKey: boolean }): Promise<PassRecord>;
   /// `account` (the prover) selects the record under the ERC-1155 binding
   ///  and is ignored for ERC-721.
-  rotateOnRequest(tokenId: string, account?: Address): Promise<PassRecord>;
+  ///  `block`: the block the request's proof was admitted at. A request
+  ///  read behind the block the pass is dated with is refused (read_failed)
+  ///  and rotates nothing: a seller answered by a node that has not reached
+  ///  the sale must not supersede the pass the buyer claimed after it.
+  rotateOnRequest(tokenId: string, account?: Address, block?: bigint): Promise<PassRecord>;
   /// The account passes were last issued to, or null.
   holderOf(tokenId: string, account?: Address): Promise<Address | null>;
   buildManifest(record: PassRecord, owner: Address): Promise<PassManifest>;
@@ -330,6 +343,23 @@ export interface IssuerInternals {
   ///  revoked delegation of the holder of record), or voided when the token
   ///  no longer exists. Never throws.
   lost(record: PassRecord): Promise<void>;
+  /// With `contractAccounts.readController`: read who controls the account
+  ///  the record's pass is issued to, and say whether that still is the
+  ///  controller its URLs were issued under. `key` names what was read, for
+  ///  the repeat key of the request. Without the option, or for a record
+  ///  issued to nobody: unchanged, and no read. THROWS when the controller
+  ///  could not be read: the request is then a failed read (503), never a
+  ///  verdict.
+  controllerCheck(record: PassRecord): Promise<{ changed: boolean; key: string }>;
+  /// `controllerCheck` found another controller on a request: the issuer
+  ///  has observed the change, and retires the pass now if a read at a
+  ///  named block bears it out (see loseControlIfVerified). Never throws.
+  controllerLost(record: PassRecord): Promise<void>;
+  /// With `capability.relayer`: whether a configured relayer address is the
+  ///  owner of the token or approved for it, read now. `holder` is the
+  ///  account the link acts for. Null when none is, and without the option
+  ///  (no read). THROWS when a read could not be taken.
+  relayerAuthority(tokenId: string, holder: Address): Promise<{ relayer: Address; as: "owner" | "approved" | "approved_for_all" } | null>;
   /// ERC-1155: after a pass was rendered and handed to a provider for a
   ///  request, whether the record is still the live pass that was rendered.
   ///  False when it went dark or was retired while the request ran; if it
@@ -338,6 +368,8 @@ export interface IssuerInternals {
 }
 
 type RotationReason = "transfer" | "claim" | "owner_request";
+
+const is1155Standard = (config: ResolvedIssuerConfig) => config.standard === "erc1155";
 
 /// A mark of the owed ledger (`PassStore.owe`), read: the card it is for,
 ///  what it is ("s": an update is owed; "r": an update has the pass's turn),
@@ -506,7 +538,23 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   const chain =
     options.chain ?? (options.publicClient ? publicClientChainReader(options.publicClient, { blockTag: options.blockTag ?? "latest" }) : undefined);
   if (!chain) throw new IssuerConfigError("pass publicClient or chain: check (2), the fresh entitlement read, needs a chain reader");
-  const verifier = options.verifier ?? (options.publicClient ? publicClientSignatureVerifier(options.publicClient) : eoaSignatureVerifier());
+  // With contract accounts in play, an account with no code yet is not
+  // heard unless the issuer says so (see ContractAccountsConfig.counterfactual).
+  const contractAccountsSet = options.contractAccounts?.readController !== undefined || options.contractAccounts?.rotateOnReclaim === true;
+  const counterfactual = options.contractAccounts?.counterfactual ?? !contractAccountsSet;
+  const verifier =
+    options.verifier ?? (options.publicClient ? publicClientSignatureVerifier(options.publicClient, { counterfactual }) : eoaSignatureVerifier());
+  // On a chain whose viem definition verifies signatures its own way, the
+  // account a requester names is asked by viem or by that verifier, with a
+  // `to`, and viem then follows ERC-3668 off-chain lookups unless the client
+  // says otherwise: a requester's contract could make this server fetch a
+  // URL of its choosing.
+  const viemClient = options.publicClient as { chain?: { verifyHash?: unknown }; ccipRead?: unknown } | undefined;
+  if (!options.verifier && viemClient?.chain?.verifyHash && viemClient.ccipRead !== false) {
+    (options.onWarning ?? ((m: string) => console.warn(`[erc8426/issuer] ${m}`)))(
+      "this chain verifies signatures its own way (chain.verifyHash), so a claimed account is asked through viem, which follows ERC-3668 off-chain lookups (CCIP read) by default: create the publicClient with ccipRead: false, or a contract a requester names can make this server fetch a URL",
+    );
+  }
   const is1155 = config.standard === "erc1155";
   const entitlement = options.entitlement ?? (is1155 ? minimumBalance() : ownerOnly());
   let manifestIssuer: PassIssuerIdentity | undefined;
@@ -514,6 +562,40 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     const parsed = parsePassIssuer(options.manifestIssuer, "manifestIssuer");
     if (!parsed.ok) throw new IssuerConfigError(parsed.issues.map((i) => `${i.path}: ${i.message}`).join("; "));
     manifestIssuer = parsed.issuer;
+  }
+  const relayers: Address[] = [];
+  if (config.capability.relayer !== undefined) {
+    const listed = Array.isArray(config.capability.relayer) ? config.capability.relayer : [config.capability.relayer];
+    for (const r of listed) {
+      if (typeof r !== "string" || !isAddress(r, { strict: false }) || isAddressEqual(r, zeroAddress)) {
+        throw new IssuerConfigError(`capability.relayer must be an address or a list of addresses, got ${String(r)}`);
+      }
+      relayers.push(getAddress(r));
+    }
+    if (relayers.length === 0) throw new IssuerConfigError("capability.relayer lists no address");
+    if (!config.capability.enabled) {
+      throw new IssuerConfigError("capability.relayer is set but capability.enabled is not: the relayer check guards capability actions only");
+    }
+    if (typeof chain.isApprovedForAll !== "function" || (!is1155Standard(config) && typeof chain.getApproved !== "function")) {
+      throw new IssuerConfigError(
+        "capability.relayer needs a chain reader with getApproved and isApprovedForAll: pass publicClient, or add them to your ChainReader",
+      );
+    }
+  }
+  const contractAccounts = options.contractAccounts ?? {};
+  if (contractAccounts.readController !== undefined && typeof contractAccounts.readController !== "function") {
+    throw new IssuerConfigError("contractAccounts.readController must be a function: (account, { blockNumber }) => the controller's address, or null");
+  }
+  const readController = contractAccounts.readController;
+  const rotateOnReclaim = contractAccounts.rotateOnReclaim === true;
+  const isContractAccount = contractAccounts.isContractAccount;
+  if (rotateOnReclaim && config.mode !== "gated") {
+    throw new IssuerConfigError(
+      "contractAccounts.rotateOnReclaim needs the gated configuration: it acts on a verified acquire proof, and the public manifest is served with none",
+    );
+  }
+  if (isContractAccount !== undefined && typeof isContractAccount !== "function") {
+    throw new IssuerConfigError("contractAccounts.isContractAccount must be a function: (account) => whether it is a contract account");
   }
   const stores = resolveStores(options, config, now);
   if (is1155 && typeof stores.passes.accounts !== "function") {
@@ -1754,7 +1836,10 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
   //  `block` dates the pass of a "claim" (the block the claimer was admitted
   //  at). A "transfer" leaves nobody issued, so no date; an "owner_request"
   //  keeps the holder and the date.
-  async function rotateRecord(record: PassRecord, reason: RotationReason, holder: Address | null, block?: bigint): Promise<PassRecord> {
+  //  `controller` is what a "claim" stores as the new holder's controller
+  //  (see `PassRecord.controller`). A "transfer" leaves nobody issued, so
+  //  none; an "owner_request" keeps the holder and its controller.
+  async function rotateRecord(record: PassRecord, reason: RotationReason, holder: Address | null, block?: bigint, controller?: Address | null): Promise<PassRecord> {
     // So the deletes below hit the rows that exist under the current secret.
     if (await rebind(record)) await stores.passes.put(record);
     const { migratedFrom: _settled, ...base } = record;
@@ -1769,6 +1854,8 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     };
     delete next.linkSubjects;
     forgetUpdates(next);
+    if (reason === "transfer" || (reason === "claim" && controller === undefined)) delete next.controller;
+    else if (reason === "claim") next.controller = controller!;
     // A retired pass is gone, not dark: the next claim starts a new one.
     if (reason === "transfer") delete next.dark;
     if (reason !== "owner_request") {
@@ -1802,6 +1889,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       rotatedAt: nowSeconds(),
     };
     delete next.linkSubjects;
+    delete next.controller;
     forgetUpdates(next);
     await stores.passes.put(next);
     await stores.links.delete(await digestsOf(record));
@@ -2180,6 +2268,98 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     return turn;
   }
 
+  // Contract accounts (`contractAccounts.readController`). The controller of
+  // `account`, read at `block` where one is named. Throws when it could not
+  // be read.
+  async function controllerOf(account: Address, block?: bigint): Promise<Address | null> {
+    const controller = await readController!(account, block === undefined ? {} : { blockNumber: block });
+    if (controller === null) return null;
+    if (typeof controller !== "string" || !isAddress(controller, { strict: false })) {
+      throw new Error(`contractAccounts.readController returned neither an address nor null: ${String(controller)}`);
+    }
+    return isAddressEqual(controller, zeroAddress) ? null : getAddress(controller);
+  }
+
+  // The controller a claim by `account` is admitted under, read at the block
+  // the claim was admitted at. Undefined without the option. The nonce is
+  // spent by now, so the read is tried again like the admitting one, and a
+  // read that still fails is a failed read, never a verdict.
+  async function claimController(account: Address, block: bigint | undefined): Promise<Address | null | undefined> {
+    if (!readController) return undefined;
+    try {
+      return await tryRead(() => controllerOf(account, block));
+    } catch (error) {
+      onError(error, { operation: "claim:controller" });
+      throw new IssuerError("read_failed", "the controller of the claiming account could not be read");
+    }
+  }
+
+  // A claim that would take a pass away is held to the block the pass is
+  // dated with: one read through a node that has not reached that block
+  // says nothing about the pass (see recordIssuance).
+  function refuseIfBehind(record: PassRecord, block: bigint | undefined, tokenId: string): void {
+    // An earlier version's block has no mark and is not what a loss is
+    // tested against, but it is a head the issuer had seen when it issued
+    // the pass, so a claim read below it is behind that issuance all the
+    // same.
+    const dated = datedAt(record) ?? unmarkedBlock(record);
+    if (block !== undefined && dated !== undefined && block < dated) {
+      // Transient on a live chain: the next try names a later head. It
+      // does not pass by itself where the chain was reset under a kept
+      // store (a dev chain restarted, a testnet wiped): the pass records
+      // of the old chain have to go too.
+      const message = `the claim was read at block ${block}, behind block ${dated} that the current pass is dated with; try again (if this chain was reset, its pass records must be reset with it)`;
+      onError(new Error(message), { operation: "claim:behind", tokenId });
+      throw new IssuerError("read_failed", message);
+    }
+  }
+
+  // A request found the account's controller changed. Like any loss, acting
+  // on it costs the holder a card, and a node that lags answers from the
+  // past: it would read the controller from BEFORE the claim that issued
+  // this pass and take the new controller's pass away. So the change is
+  // read again at a named head and acted on only when that head is at or
+  // after the block the pass is dated with (see loseIfVerified, whose turn
+  // per pass this shares). A reader that cannot name a block is asked a
+  // second time. A pass with no block is not taken; its requests stay
+  // refused by the read all the same.
+  //
+  // The pass is always retired, under both bindings and whatever
+  // `lostEntitlement` says: the account still holds, so there is no holding
+  // to wait for, and the card on the previous controller's device must not
+  // come back to life for the next one.
+  async function loseControlIfVerified(record: PassRecord): Promise<"retired" | null> {
+    const account = record.lastIssuedTo;
+    if (!readController || account === null) return null;
+    const key = passRecordKey(record);
+    const turn = (losing.get(key) ?? Promise.resolve()).then(async () => {
+      let head: bigint | undefined;
+      if (typeof chain!.blockNumber === "function") {
+        const dated = lossFloor(record);
+        if (dated === undefined) return null;
+        head = await chain!.blockNumber!();
+        if (head < dated) return null;
+      }
+      if (sameController(record.controller, await controllerOf(account, head))) return null;
+      const current = await stores.passes.get(key);
+      if (!current || current.lastIssuedTo === null || current.serial !== record.serial || !isAddressEqual(current.lastIssuedTo, account)) return null;
+      // Claimed again meanwhile, under the controller that is there now.
+      if (current.controller !== record.controller && !(current.controller && record.controller && isAddressEqual(current.controller, record.controller))) return null;
+      if (head !== undefined) {
+        const floor = lossFloor(current);
+        if (floor === undefined || head < floor) return null;
+      }
+      await rotateRecord(current, "transfer", null);
+      return "retired" as const;
+    });
+    const settled = turn.catch(() => undefined);
+    losing.set(key, settled);
+    void settled.then(() => {
+      if (losing.get(key) === settled) losing.delete(key);
+    });
+    return turn;
+  }
+
   // A dark pass whose account holds again: the same card, live. `block` is
   // the block the account was read as holding at, absent when the reader
   // cannot name one. It is a new issuance as far as an older transfer log is
@@ -2256,6 +2436,25 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         onError(error, { operation: "holdings:read", tokenId: id });
         failed.push(account);
         continue;
+      }
+      // Holding, but under another controller: the pass is not revived,
+      // dated or refreshed on the previous controller's card. Retired where
+      // a read at a named block bears the change out, as on a request.
+      if (holds && readController) {
+        let changed: boolean;
+        let did: "retired" | null = null;
+        try {
+          changed = !sameController(record.controller, await controllerOf(account));
+          if (changed) did = await loseControlIfVerified(record);
+        } catch (error) {
+          onError(error, { operation: "holdings:read", tokenId: id });
+          failed.push(account);
+          continue;
+        }
+        if (changed) {
+          if (did) summary.retired.push(account);
+          continue;
+        }
       }
       const retire = config.lostEntitlement === "retire";
       if (record.dark && retire) {
@@ -2356,6 +2555,25 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       onError(error, { operation: "update:read", tokenId: id });
       return "failed";
     }
+    // Entitled, but under another controller: the content is not pushed to
+    // the previous controller's card. Retired where a read at a named block
+    // bears the change out, as on a request.
+    if (owner !== null && stillEntitled && readController) {
+      let changed: boolean;
+      let did: "retired" | null = null;
+      try {
+        changed = !sameController(record.controller, await controllerOf(holder));
+        if (changed) did = await loseControlIfVerified(record);
+      } catch (error) {
+        onError(error, { operation: "update:read", tokenId: id });
+        return "failed";
+      }
+      if (changed) {
+        // Not borne out: nothing is pushed either (see below).
+        if (did && turn === "later") disarm(record);
+        return did ? "rotated" : "updated";
+      }
+    }
     if (owner === null || !stillEntitled) {
       // One read does not take a pass away (see loseIfVerified). Where
       // the loss is not borne out nothing is pushed either: content is
@@ -2404,12 +2622,40 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       if (turn === "later") disarm(mine);
       return "lost";
     }
+    // As in refreshToken: holding, but under another controller.
+    if (readController && !sameController(mine.controller, await controllerOf(account))) {
+      if (!(await loseControlIfVerified(mine))) return "updated";
+      if (turn === "later") disarm(mine);
+      return "lost";
+    }
     if (mine.dark) await reviveIfHeld(mine);
     else {
       await dateOnSight(mine, account);
       if (turn !== "later") await refresh(mine, account, owed);
     }
     return "updated";
+  }
+
+  // `contractAccounts.rotateOnReclaim`: whether the proven claimer is a
+  // contract account. A read that fails is a failed read: the claim is not
+  // answered as though the account were a plain one.
+  //
+  // A proven claim by the account the pass is already issued to rotates it
+  // when the claimer is a contract account and nothing says its controller
+  // is who it was: `rotateOnReclaim`, or `readController` answering null (a
+  // contract account that reader does not know how to ask is never taken
+  // for an account with no controller). A contract account is one whose
+  // proof its own key did not sign, unless `isContractAccount` narrows it.
+  async function reclaimRotates(account: Address, proof: { ownKey: boolean } | undefined, controller: Address | null | undefined): Promise<boolean> {
+    if (!proof || proof.ownKey) return false;
+    if (!rotateOnReclaim && !(readController && controller === null)) return false;
+    if (!isContractAccount) return true;
+    try {
+      return await tryRead(() => isContractAccount(account));
+    } catch (error) {
+      onError(error, { operation: "claim:account-kind" });
+      throw new IssuerError("read_failed", "whether the claiming account is a contract account could not be read");
+    }
   }
 
   const internals: IssuerInternals = {
@@ -2473,7 +2719,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     // first claim: acquisition URLs MUST rotate before the manifest is
     // returned." The very first issuance only records the account: no earlier
     // holder has URLs to retire.
-    async recordIssuance(tokenId, account, block) {
+    async recordIssuance(tokenId, account, block, proof) {
       if (is1155) {
         // One record per id and account, so a claim never touches another
         // holder's pass. The prover was just read as entitled. A record
@@ -2481,6 +2727,29 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         // claim: the links it holds were minted at creation or at the
         // retirement and nobody has seen them. A dark pass comes back.
         let mine = await loadOrCreate(tokenId, account);
+        const controller = await claimController(account, block);
+        // The same account under another controller is another party: its
+        // pass is retired as for a loss, and this is then a first claim.
+        const controlChanged = readController !== undefined && mine.lastIssuedTo !== null && !sameController(mine.controller, controller!);
+        if (controlChanged) {
+          refuseIfBehind(mine, block, tokenId);
+          mine = await rotateRecord(mine, "transfer", null);
+        }
+        if (mine.lastIssuedTo !== null && (await reclaimRotates(account, proof, controller))) {
+          // A rotation takes the installed pass of whoever holds it now, so
+          // it is held to the block that pass is dated with: a previous
+          // controller answered by a node behind the change of control must
+          // not take the pass the new controller claimed after it.
+          refuseIfBehind(mine, block, tokenId);
+          if (!mine.dark) {
+            const fresh = await rotateRecord(mine, "owner_request", null);
+            await heldAt(fresh, block);
+            return fresh;
+          }
+          // A dark pass does not come back on the card that is out there:
+          // it is retired, and this is a first claim.
+          mine = await rotateRecord(mine, "transfer", null);
+        }
         if (mine.lastIssuedTo !== null && !mine.dark) {
           await heldAt(mine, block);
           return mine;
@@ -2490,6 +2759,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         if (mine.dark && config.lostEntitlement === "retire") mine = await rotateRecord(mine, "transfer", null);
         const wasDark = mine.dark === true && mine.lastIssuedTo !== null;
         mine.lastIssuedTo = account;
+        if (controller !== undefined) mine.controller = controller;
         // Dated by the block the claim was admitted at (see admitAtHead).
         if (wasDark) await revive(mine, block);
         else {
@@ -2500,14 +2770,35 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         return mine;
       }
       const record = await loadOrCreate(tokenId);
+      const controller = await claimController(account, block);
       if (record.lastIssuedTo === null) {
         record.lastIssuedTo = account;
+        if (controller !== undefined) record.controller = controller;
         // Dated by the block the claim was admitted at (see admitAtHead).
         dateIssuance(record, block);
         await stores.passes.put(record);
         return record;
       }
       if (isAddressEqual(record.lastIssuedTo, account)) {
+        // The account the pass is issued to, under another controller: the
+        // token did not move, but another party now acts for the account.
+        // That is a first claim like another account's: the URLs rotate
+        // before the manifest is returned, and what the previous controller
+        // holds stops resolving. Held to the same block test.
+        if (readController && !sameController(record.controller, controller!)) {
+          refuseIfBehind(record, block, tokenId);
+          return rotateRecord(record, "claim", account, block, controller);
+        }
+        // No way to read the controller: every proven claim by a contract
+        // account rotates (`contractAccounts.rotateOnReclaim`).
+        if (await reclaimRotates(account, proof, controller)) {
+          // Held to the block the pass is dated with, as every claim that
+          // takes a pass is (see the ERC-1155 branch above).
+          refuseIfBehind(record, block, tokenId);
+          const fresh = await rotateRecord(record, "owner_request", null);
+          await heldAt(fresh, block);
+          return fresh;
+        }
         await heldAt(record, block);
         return record;
       }
@@ -2517,20 +2808,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       // a node that has not seen the sale is admitted at that node's head,
       // where the buyer does not hold yet; that says nothing about a pass
       // the buyer claimed after it.
-      // An earlier version's block has no mark and is not what a loss is
-      // tested against, but it is a head the issuer had seen when it issued
-      // the pass, so a claim read below it is behind that issuance all the
-      // same.
-      const dated = datedAt(record) ?? unmarkedBlock(record);
-      if (block !== undefined && dated !== undefined && block < dated) {
-        // Transient on a live chain: the next try names a later head. It
-        // does not pass by itself where the chain was reset under a kept
-        // store (a dev chain restarted, a testnet wiped): the pass records
-        // of the old chain have to go too.
-        const message = `the claim was read at block ${block}, behind block ${dated} that the current pass is dated with; try again (if this chain was reset, its pass records must be reset with it)`;
-        onError(new Error(message), { operation: "claim:behind", tokenId });
-        throw new IssuerError("read_failed", message);
-      }
+      refuseIfBehind(record, block, tokenId);
       // Under an additive policy (delegation) the holder of record may still
       // be entitled: then this is not a new holder, just another entitled
       // account, and it shares the holder's pass rather than voiding it. The
@@ -2561,7 +2839,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         throw new IssuerError("read_failed", "the fresh entitlement read of the previous holder could not be taken");
       }
       if (previousStillEntitled) return record;
-      return rotateRecord(record, "claim", account, block);
+      return rotateRecord(record, "claim", account, block, controller);
     },
 
     async holderOf(tokenId, account) {
@@ -2569,8 +2847,10 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     },
 
     // ERC-1155: the prover's own record and no other holder's.
-    async rotateOnRequest(tokenId, account) {
-      return rotateRecord(await loadOrCreate(tokenId, account), "owner_request", null);
+    async rotateOnRequest(tokenId, account, block) {
+      const record = await loadOrCreate(tokenId, account);
+      refuseIfBehind(record, block, tokenId);
+      return rotateRecord(record, "owner_request", null);
     },
 
     async buildManifest(record, owner) {
@@ -2647,6 +2927,40 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         await loseIfVerified(record, record.lastIssuedTo);
       } catch (error) {
         onError(error, { operation: "holdings:lost", tokenId: record.tokenId });
+      }
+    },
+    async controllerCheck(record) {
+      const account = record.lastIssuedTo;
+      if (!readController || account === null) return { changed: false, key: "-" };
+      const fresh = await controllerOf(account);
+      return { changed: !sameController(record.controller, fresh), key: fresh === null ? "none" : fresh.toLowerCase() };
+    },
+    async relayerAuthority(tokenId, holder) {
+      if (relayers.length === 0) return null;
+      const t = token(tokenId);
+      if (is1155) {
+        for (const relayer of relayers) {
+          if (isAddressEqual(relayer, holder)) return { relayer, as: "owner" };
+          if (await chain!.isApprovedForAll!(t, holder, relayer)) return { relayer, as: "approved_for_all" };
+        }
+        return null;
+      }
+      // ERC-721 authority follows the owner, who is not always the account
+      // the link acts for (a renter, a delegate).
+      const [owner, approved] = await Promise.all([chain!.ownerOf(t), chain!.getApproved!(t)]);
+      for (const relayer of relayers) {
+        if (owner !== null && isAddressEqual(relayer, owner)) return { relayer, as: "owner" };
+        if (isAddressEqual(relayer, holder)) return { relayer, as: "owner" };
+        if (approved !== null && isAddressEqual(relayer, approved)) return { relayer, as: "approved" };
+        if (owner !== null && (await chain!.isApprovedForAll!(t, owner, relayer))) return { relayer, as: "approved_for_all" };
+      }
+      return null;
+    },
+    async controllerLost(record) {
+      try {
+        await loseControlIfVerified(record);
+      } catch (error) {
+        onError(error, { operation: "controller:lost", tokenId: record.tokenId });
       }
     },
     async onPassUpdate(fromTokenId, toTokenId) {

@@ -174,8 +174,8 @@ Read [docs/security.md](docs/security.md) before going to production.
 pnpm install
 pnpm build                 # TypeScript packages
 pnpm test                  # vitest: unit, integration and end-to-end suites
-git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std packages/contracts/lib/forge-std
-pnpm test:contracts        # Foundry
+pnpm test:contracts        # Foundry (puts forge-std v1.16.2 in packages/contracts/lib on a fresh clone)
+pnpm test:viem-floor       # the built packages beside the oldest viem the peer range admits (tests/viem-floor)
 ```
 
 The end-to-end suite needs [Foundry](https://book.getfoundry.sh) (`anvil`) on your PATH or at `~/.foundry/bin`.

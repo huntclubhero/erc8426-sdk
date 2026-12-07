@@ -3,7 +3,12 @@ import { statusForError, type WalletPassErrorCode } from "@erc8426/core";
 /// Every `error` code the issuer's HTTP surface answers with: the shared
 ///  protocol codes from core, plus the issuer's own for requests outside the
 ///  protocol (a bad body, a route that does not exist, a failed action).
-export type IssuerErrorCode = WalletPassErrorCode | "invalid_request" | "method_not_allowed" | "action_failed" | "internal_error";
+///  `relayer_has_authority` (409) is the issuer's own as well: a capability
+///  action refused because the relayer that would send it is the owner of,
+///  or approved for, the token (`capability.relayer`). It is a state of the
+///  token the holder can change (remove the approval), not a verdict on the
+///  holder, so never 403.
+export type IssuerErrorCode = WalletPassErrorCode | "invalid_request" | "method_not_allowed" | "action_failed" | "internal_error" | "relayer_has_authority";
 
 export function statusForIssuerError(code: IssuerErrorCode): number {
   switch (code) {
@@ -11,6 +16,8 @@ export function statusForIssuerError(code: IssuerErrorCode): number {
       return 400;
     case "method_not_allowed":
       return 405;
+    case "relayer_has_authority":
+      return 409;
     case "action_failed":
     case "internal_error":
       return 500;

@@ -17,6 +17,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { after } from "next/server";
 import { assetId, erc721Abi, walletPassAbi, type PassContent } from "@erc8426/core";
 import {
+  IssuerError,
   ActionError,
   createIssuer,
   kvRateLimiter,
@@ -339,7 +340,24 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
       for (const log of updates) {
         const args = log.args as { tokenId?: bigint; fromTokenId?: bigint; toTokenId?: bigint };
         if (log.eventName === "PassUpdate" && args.tokenId !== undefined) await issuer.onPassUpdate(args.tokenId);
-        else if (log.eventName === "BatchPassUpdate" && args.fromTokenId !== undefined) await issuer.onPassUpdate(args.fromTokenId, args.toTokenId);
+        else if (log.eventName === "BatchPassUpdate" && args.fromTokenId !== undefined) {
+          try {
+            await issuer.onPassUpdate(args.fromTokenId, args.toTokenId);
+          } catch (error) {
+            // A range wider than maxBatchRange on a pass store with no
+            // tokenIds() index (kvStores) is refused by name: the issuer
+            // cannot say which passes it issued in a range it cannot walk.
+            // A contract built on ERC721WalletPass emits exactly such a
+            // signal, BatchPassUpdate(0, max), when its pass base URI
+            // changes. Nothing is lost by passing over it (each pass is
+            // rendered again on its next signal or claim), and stopping here
+            // would hold the cursor at this log for good. Any other failure
+            // is thrown as before, so the cursor stays and the log is tried
+            // again.
+            if (!(error instanceof IssuerError) || error.code !== "invalid_request") throw error;
+            console.warn(`[sync] skipped a BatchPassUpdate the pass store cannot serve: ${error.message}`);
+          }
+        }
       }
       const next = to + 1n;
       if (redis) await redis.set(cursorKey, next.toString());

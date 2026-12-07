@@ -4,8 +4,17 @@ import { parseChallenge, sameToken, tokenRef, type AuthError, type ParsedChallen
 import type { ResolvedIssuerConfig } from "./config.js";
 import type { ChainReader } from "./chain.js";
 import { checkEntitlement, type EntitlementPolicy, type EntitlementResult } from "./entitlement.js";
-import type { SignatureVerifier } from "./signature.js";
+import { VerifierUnavailable, signedByOwnKey, type SignatureVerifier } from "./signature.js";
 import type { NonceStore } from "./stores.js";
+
+/// How far ahead of the verifier's clock a challenge's Issued At may be:
+///  enough for the clocks of two instances behind one load balancer to
+///  differ, and no more.
+export const MAX_ISSUED_AT_AHEAD_MS = 60_000;
+
+/// How many times the second signature check (at a named block) is tried
+///  when the chain gives no answer, as the admitting read is.
+const SECOND_CHECK_ATTEMPTS = 3;
 
 export interface AuthorizeDeps {
   config: ResolvedIssuerConfig;
@@ -54,6 +63,12 @@ export type AuthorizeResult =
       /// The block check (2) was read at, when the request set `atHead` and
       ///  the reader could name one.
       block?: bigint;
+      /// Whether the signature is the claimed account's own key's (an
+      ///  externally owned account, or one with an EIP-7702 delegation).
+      ///  False for a contract account: something other than a key decides
+      ///  who can sign for it, and that can change while the account goes on
+      ///  holding the token.
+      ownKey: boolean;
     }
   | {
       ok: false;
@@ -91,6 +106,13 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   const parsed = parseChallenge(input.message);
   if (!parsed) return { ok: false, error: "invalid_message" };
 
+  // Issued At is when the message was written, and the verifier writes its
+  // challenges from its own clock. A message with none, or with one well
+  // ahead of that clock, is not a challenge this verifier wrote. Not what
+  // stops a replay (the nonce and its record do); refused before the nonce
+  // is looked at, like every other message that is not a challenge.
+  if (!parsed.issuedAt || parsed.issuedAt.getTime() > nowMs + MAX_ISSUED_AT_AHEAD_MS) return { ok: false, error: "invalid_message" };
+
   // Verifier identity: keeps a challenge signed for one issuer from being
   // presented to another that gates the same token.
   if (parsed.domain !== config.domain) return { ok: false, error: "domain_mismatch" };
@@ -125,14 +147,23 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   if (!bound) return { ok: false, error: "binding_mismatch" };
 
   // Signature for the claimed account (EOA, ERC-1271 or ERC-6492, per the
-  // verifier). A verifier that throws has not validated anything.
+  // verifier). A verifier that throws has not validated anything. One throw
+  // is not a refusal: `VerifierUnavailable` says the check could not be
+  // taken (the chain call behind a contract account's validation got no
+  // answer). That is a failed read, retryable, and never told to the holder
+  // as a wrong signature. The nonce is spent all the same: the client's next
+  // step is a fresh challenge.
   let valid: boolean;
   try {
     valid = await deps.verifier.verify({ address: parsed.address, message: input.message, signature: input.signature });
-  } catch {
+  } catch (error) {
+    if (unavailable(error)) return { ok: false, error: "read_failed" };
     valid = false;
   }
   if (!valid) return { ok: false, error: "signature_invalid" };
+  // Whose signature it is, told offline: the account's own key (bare, or
+  // inside one ERC-6492 or ERC-8010 wrapper), or not.
+  const ownKey = await signedByOwnKey(parsed.address, input.message, input.signature);
 
   // Check (2): the fresh entitlement read, now. It closes the transfer
   // window. A read that could not be taken fails closed as retryable and is
@@ -163,5 +194,56 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   }
   if (!entitled.entitled) return { ok: false, error: "not_owner", account: parsed.address };
 
-  return { ok: true, account: parsed.address, via: entitled.via, token: served, challenge: parsed, ...(block === undefined ? {} : { block }) };
+  // A contract account's signature was checked in whatever state the node
+  // that answered had, and what such an account answers depends on state:
+  // who controls it now. So the signature is checked again AT a named block,
+  // on every route (a claim, a signed action, a rotate request): the block
+  // the claim is admitted at where there is one, since the entitlement and
+  // the controller are read there, and otherwise a head the reader names
+  // now. A node asked for a block it has not reached either refuses or, on
+  // some networks, answers `null` or `0x`; the verifier's call carries a
+  // marker that proves it ran, so both are "no answer" (503, tried again)
+  // where a node that lags behind a change of control would otherwise have
+  // vouched for the previous controller.
+  //
+  // What this does not close: a node that answers from another block's state
+  // whatever block is named; a head that is itself named by a node behind
+  // the change (the check is then taken in that node's past, as every read
+  // of this request may be: the lag the spec accepts as a wider transfer
+  // window), and a reader that names no head at all (`blockTag` "safe" or
+  // "finalized", or a ChainReader with no `blockNumber`), where the
+  // signature is checked once, at the verifier's own tag.
+  if (!ownKey) {
+    let at = block;
+    if (at === undefined && typeof deps.chain.blockNumber === "function") {
+      try {
+        at = await deps.chain.blockNumber();
+      } catch {
+        return { ok: false, error: "read_failed" };
+      }
+    }
+    if (at !== undefined) {
+      // Tried again like the admitting read: the nonce is spent, and a node
+      // that lacks the block it was just asked about a moment ago usually
+      // has it on the next try.
+      let stillValid = false;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          stillValid = await deps.verifier.verify({ address: parsed.address, message: input.message, signature: input.signature, blockNumber: at });
+          break;
+        } catch (error) {
+          if (!unavailable(error)) break;
+          if (attempt >= SECOND_CHECK_ATTEMPTS) return { ok: false, error: "read_failed" };
+          await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+        }
+      }
+      if (!stillValid) return { ok: false, error: "signature_invalid" };
+    }
+  }
+
+  return { ok: true, account: parsed.address, via: entitled.via, token: served, challenge: parsed, ownKey, ...(block === undefined ? {} : { block }) };
+}
+
+function unavailable(error: unknown): boolean {
+  return error instanceof VerifierUnavailable || (error as { name?: unknown } | null)?.name === "VerifierUnavailable";
 }

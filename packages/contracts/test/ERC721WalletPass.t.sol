@@ -77,6 +77,33 @@ contract ERC721WalletPassTest is Test {
         assertEq(empty.passURI(1), "https://p.example/1");
     }
 
+    /// A change of the base moves every token's passURI, so it is signalled
+    ///  with the standard's own event over the whole id space, after the
+    ///  contract's own event. No ERC-4906 event goes with it, mirroring or
+    ///  not: tokenURI did not change.
+    function test_SetPassBaseURISignalsEveryPass() public {
+        pass.mint(alice, 3);
+        vm.recordLogs();
+        pass.setPassBaseURI("https://new.example/");
+        _assertBaseChangeLogs(vm.getRecordedLogs(), "https://new.example/");
+
+        MirroringHarness m = new MirroringHarness(BASE);
+        m.mint(alice, 3);
+        vm.recordLogs();
+        m.setPassBaseURI("https://new.example/");
+        _assertBaseChangeLogs(vm.getRecordedLogs(), "https://new.example/");
+    }
+
+    function _assertBaseChangeLogs(Vm.Log[] memory logs, string memory base) internal pure {
+        assertEq(logs.length, 2);
+        assertEq(logs[0].topics[0], keccak256("PassBaseURIUpdated(string)"));
+        assertEq(abi.decode(logs[0].data, (string)), base);
+        assertEq(logs[1].topics[0], keccak256("BatchPassUpdate(uint256,uint256)"));
+        (uint256 from, uint256 to) = abi.decode(logs[1].data, (uint256, uint256));
+        assertEq(from, 0);
+        assertEq(to, type(uint256).max);
+    }
+
     function test_SetPassBaseURIEmitsAndApplies() public {
         pass.mint(alice, 3);
         vm.expectEmit(address(pass));

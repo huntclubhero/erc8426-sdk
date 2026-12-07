@@ -1,5 +1,7 @@
-import { BaseError, ContractFunctionRevertedError, getAddress, isAddressEqual, zeroAddress, type Address, type Hex } from "viem";
+import { decodeAbiParameters, getAddress, isAddressEqual, zeroAddress, type Address, type ContractFunctionRevertedError, type Hex } from "viem";
 import { erc1155Abi, erc4907Abi, erc721Abi, type TokenRef } from "@erc8426/core";
+
+import { executionReverted, findCause, revertDataOf, saysRevertPhrase } from "./staticCall.js";
 
 /// Fresh chain reads for check (2).
 ///
@@ -39,6 +41,13 @@ export interface ChainReader {
   ///  and a read at it would bypass the tag (`publicClientChainReader`
   ///  leaves it out for "safe" and "finalized").
   blockNumber?(): Promise<bigint>;
+  /// ERC-721 `getApproved(tokenId)`: the account approved for the token, or
+  ///  null when there is none (or the token does not exist). Needed only
+  ///  with `capability.relayer`.
+  getApproved?(token: TokenRef, blockNumber?: bigint): Promise<Address | null>;
+  /// `isApprovedForAll(owner, operator)`, ERC-721 and ERC-1155 alike. Needed
+  ///  only with `capability.relayer`.
+  isApprovedForAll?(token: TokenRef, owner: Address, operator: Address, blockNumber?: bigint): Promise<boolean>;
   /// ERC-4907 rental state. `user` is null when there is no user. Needed only
   ///  by the `rental4907` policy.
   userOf?(token: TokenRef, blockNumber?: bigint): Promise<{ user: Address | null; expires: bigint }>;
@@ -98,16 +107,57 @@ export const delegateRegistryAbi = [
   },
 ] as const;
 
+// Told by name down the chain of causes, not by `instanceof`: an application
+// that holds two copies of viem hands the issuer a client whose errors are
+// the other copy's (see findCause). By `instanceof` no revert would be seen
+// at all there, and a burned token would read as a failed read for ever.
+//
+// The name alone is not enough either. viem names ANY failure with JSON-RPC
+// code -32603 ("Internal error", which is what a provider answers for an
+// upstream timeout or its own fault) a ContractFunctionRevertedError, exactly
+// as it names a real revert. A revert is the chain's answer; an internal
+// error is no answer. So the error must also carry evidence that the EVM
+// reverted. What that evidence looks like differs across the viem versions
+// this package supports: from 2.21.0 a ContractFunctionRevertedError has no
+// `raw` and no cause leading back to the RPC error, and what it knows is in
+// `signature` (the selector of an error the ABI does not have), `data` (a
+// decoded error) and `reason` (the node's own words, "execution reverted"
+// for a revert with no data, "Internal error" for the provider's fault).
+// Later versions add `raw` and keep the RPC error (code 3) as a cause.
+export function revertEvidence(error: unknown): boolean {
+  const isHex = (v: unknown) => typeof v === "string" && /^0x[0-9a-fA-F]+$/.test(v);
+  // `reason` is the node's own message as viem kept it on the revert error.
+  const says = saysRevertPhrase;
+  return (
+    executionReverted(error) ||
+    findCause(
+      error,
+      (e) =>
+        // No bare `code === 3` here: `executionReverted` above is what reads
+        // a code, on its own terms (a number a provider THREW is not
+        // believed alone).
+        isHex(e.raw) ||
+        isHex(e.signature) ||
+        isHex(e.data) ||
+        isHex((e.data as { data?: unknown } | undefined)?.data) ||
+        typeof (e.data as { errorName?: unknown } | undefined)?.errorName === "string" ||
+        says(e.reason),
+    ) !== null
+  );
+}
+
 function revertOf(error: unknown): ContractFunctionRevertedError | null {
-  if (error instanceof ContractFunctionRevertedError) return error;
-  if (!(error instanceof BaseError)) return null;
-  return (error.walk((e) => e instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null) ?? null;
+  const named = findCause(error, (e) => e.name === "ContractFunctionRevertedError") as ContractFunctionRevertedError | null;
+  return named && revertEvidence(error) ? named : null;
 }
 
 /// True when the error is a contract revert (the chain answered), as opposed
 ///  to a transport or node failure (no answer).
 export function isRevert(error: unknown): boolean {
-  return revertOf(error) !== null;
+  // viem's readContract names a revert only under code 3 (and -32603); a
+  // node that answers one under another code is believed on its own
+  // JSON-RPC error (see `executionReverted`).
+  return revertOf(error) !== null || executionReverted(error);
 }
 
 /// The ERC-721 nonexistent-token errors: OpenZeppelin 5 `ERC721NonexistentToken(uint256)`
@@ -116,12 +166,30 @@ export function isRevert(error: unknown): boolean {
 const NONEXISTENT_SELECTOR = "0x7e273289";
 const NONEXISTENT_REASON = /nonexistent token|invalid token id|token does not exist/i;
 
+/// Whether raw revert data says the token does not exist: OpenZeppelin 5
+///  `ERC721NonexistentToken(uint256)`, or an `Error(string)` whose reason
+///  says so in one of the older wordings.
+export function isNonexistentRevertData(data: Hex | undefined): boolean {
+  if (!data) return false;
+  const lower = data.toLowerCase();
+  if (lower.startsWith(NONEXISTENT_SELECTOR)) return true;
+  if (!lower.startsWith("0x08c379a0")) return false;
+  try {
+    const [reason] = decodeAbiParameters([{ type: "string" }], `0x${data.slice(10)}` as Hex);
+    return NONEXISTENT_REASON.test(reason);
+  } catch {
+    return false;
+  }
+}
+
 /// True only for a revert that says the token does not exist. Any other
 ///  revert (a paused contract, a proxy mid-upgrade, a custom guard) says
 ///  nothing about ownership, so it is a failed read, never a burn.
 export function isNonexistentTokenRevert(error: unknown): boolean {
   const r = revertOf(error);
-  if (!r) return false;
+  // A revert viem did not name one (a revert a node answers inside an HTTP
+  // 500, beside an older viem): decided from the revert data itself.
+  if (!r) return executionReverted(error) && isNonexistentRevertData(revertDataOf(error));
   return (
     r.data?.errorName === "ERC721NonexistentToken" ||
     r.signature === NONEXISTENT_SELECTOR ||
@@ -132,6 +200,21 @@ export function isNonexistentTokenRevert(error: unknown): boolean {
 
 // ownerOf, userOf and userExpires plus the error that marks nonexistence, so
 // viem decodes it by name.
+const approvalAbi = [
+  { type: "function", name: "getApproved", stateMutability: "view", inputs: [{ name: "tokenId", type: "uint256" }], outputs: [{ name: "", type: "address" }] },
+  {
+    type: "function",
+    name: "isApprovedForAll",
+    stateMutability: "view",
+    inputs: [
+      { name: "owner", type: "address" },
+      { name: "operator", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  { type: "error", name: "ERC721NonexistentToken", inputs: [{ name: "tokenId", type: "uint256" }] },
+] as const;
+
 const readAbi = [
   ...erc721Abi,
   ...erc4907Abi,
@@ -182,6 +265,36 @@ export function publicClientChainReader(client: ReadContractClient, options: { b
       });
       if (typeof balance !== "bigint") throw new Error(`unexpected read result: ${String(balance)}`);
       return balance;
+    },
+
+    async getApproved(token, blockNumber) {
+      try {
+        const approved = await client.readContract({
+          address: token.contract,
+          abi: approvalAbi,
+          functionName: "getApproved",
+          args: [BigInt(token.tokenId)],
+          ...at(blockNumber),
+        });
+        return nonZero(approved);
+      } catch (error) {
+        // A token that does not exist has nobody approved. Any other
+        // failure is a read that could not be taken.
+        if (isNonexistentTokenRevert(error)) return null;
+        throw error;
+      }
+    },
+
+    async isApprovedForAll(token, owner, operator, blockNumber) {
+      const result = await client.readContract({
+        address: token.contract,
+        abi: approvalAbi,
+        functionName: "isApprovedForAll",
+        args: [owner, operator],
+        ...at(blockNumber),
+      });
+      if (typeof result !== "boolean") throw new Error(`unexpected read result: ${String(result)}`);
+      return result;
     },
 
     // Only a reader at `latest` names its head. A head is the newest block,

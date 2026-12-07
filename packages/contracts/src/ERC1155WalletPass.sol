@@ -70,10 +70,13 @@ abstract contract ERC1155WalletPass is ERC1155Supply, IERC1155WalletPass {
     }
 
     /// @dev Replace the pass base URI. Gate the external setter in the
-    ///  inheriting contract.
+    ///  inheriting contract. Every id's `passURI` changes with it, so the
+    ///  change is signalled for the whole id space with
+    ///  `BatchPassUpdate(0, type(uint256).max)` (see `ERC721WalletPass`).
     function _setPassBaseURI(string memory newPassBaseURI) internal virtual {
         _passBaseURI = newPassBaseURI;
         emit PassBaseURIUpdated(newPassBaseURI);
+        emit BatchPassUpdate(0, type(uint256).max);
     }
 
     /// @dev Signal that pass content for `id` changed. The signal concerns

@@ -1,5 +1,5 @@
 import { isAddressEqual, type Address } from "viem";
-import { actionUrn, parseAssetId, parseChallenge, sameToken, type ParsedChallenge, type TokenRef } from "@erc8426/core";
+import { actionUrn, defaultStatement, parseAssetId, parseChallenge, sameToken, type ParsedChallenge, type TokenRef } from "@erc8426/core";
 
 /// What the user asked to sign for. The challenge an issuer returns must be
 ///  scoped to exactly this before the SDK lets a signer see it.
@@ -16,6 +16,15 @@ export interface ExpectedScope {
   ///  artifact until it expires, so an issuer asking for a long-lived one is
   ///  asking for more than a manifest fetch needs.
   maxTtlSeconds?: number;
+  /// Refuse a challenge whose statement (the line a wallet shows the person
+  ///  signing) is anything but the standard one for this scope:
+  ///  `defaultStatement(action, tokenId, domain)`. Default false: the
+  ///  statement binds nothing, the resources do, and an issuer may word it
+  ///  its own way. Set it where the person reads the statement and nothing
+  ///  else, so that an issuer cannot put "Sign in to claim your reward"
+  ///  above resources that authorize something else. An issuer that sets
+  ///  its own `statement` is then refused.
+  strictStatement?: boolean;
 }
 
 export type ScopeFailure =
@@ -77,6 +86,13 @@ export function checkChallengeScope(message: string, expected: ExpectedScope): S
   }
   if (parsed.resources[1] !== urn) {
     return { ok: false, code: "binding_mismatch", detail: `the second resource is ${parsed.resources[1]}, not ${urn}` };
+  }
+
+  if (expected.strictStatement) {
+    const standard = defaultStatement(expected.action, expected.token.tokenId, parsed.domain);
+    if (parsed.statement !== standard) {
+      return { ok: false, code: "binding_mismatch", detail: `the statement is not the standard one for this request ("${standard}")` };
+    }
   }
 
   const now = (expected.now ?? new Date()).getTime();

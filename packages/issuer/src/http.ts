@@ -376,7 +376,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // A first claim rotates before the manifest is built. Another entitled
     // account under an additive policy shares the holder of record's pass,
     // so the pass is always rendered for the holder of record.
-    const record = await x.recordIssuance(tokenId, result.account, result.block);
+    const record = await x.recordIssuance(tokenId, result.account, result.block, { ownKey: result.ownKey });
     const built = await x.buildManifest(record, record.lastIssuedTo ?? result.account);
     // As on a download: a manifest built for a pass that went dark or was
     // retired meanwhile is not handed out.
@@ -455,8 +455,11 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     const proof = readProof(request, body);
     if (proof.kind === "absent") return json(401, { error: "proof_required", challenge: challengeUri });
     if (proof.kind === "malformed") return error(proof.error, { message: proof.message });
-    // A rotate proof, and only a rotate proof, with its own fresh read.
-    const result = await x.authorize({ ...proof.proof, tokenId, action: ROTATE_ACTION });
+    // A rotate proof, and only a rotate proof, with its own fresh read. The
+    // read is taken at a head the node has just named, as a claim's is: a
+    // rotation supersedes the installed pass of whoever holds it now, so it
+    // is held to the block that pass is dated with (see rotateOnRequest).
+    const result = await x.authorize({ ...proof.proof, tokenId, action: ROTATE_ACTION, atHead: true });
     if (!result.ok) {
       await actOnLoss(result, tokenId, ROTATE_ACTION);
       return refuse(result.error, challengeUri);
@@ -478,7 +481,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // The response never carries the manifest: a proof for any other action
     // MUST NOT resolve it. The holder re-adds the new pass with an acquire
     // proof, and the holder of record is unchanged.
-    await x.rotateOnRequest(tokenId, result.account);
+    await x.rotateOnRequest(tokenId, result.account, result.block);
     return json(200, { ok: true, rotated: true });
   }
 
@@ -564,7 +567,31 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
         return error("read_failed");
       }
     }
-    const readKey = entitled?.entitled ? `${entitled.via}:${holder!.toLowerCase()}` : "none";
+    // Contract accounts: who controls the holder now (no read without the
+    // option). Read before the repeat store is consulted, like the
+    // entitlement, and part of the key: a recorded answer is never served
+    // once the controller changed.
+    let control = { changed: false, key: "-" };
+    if (holder) {
+      try {
+        control = await x.controllerCheck(record);
+      } catch {
+        return error("read_failed");
+      }
+    }
+    // `capability.relayer`: a relayer that is the owner of the token, or
+    // approved for it, does not act for a bearer link (no read without the
+    // option). Read here, and part of the key, so the refusal is not
+    // replayed once the holder has removed the approval.
+    let authority: Awaited<ReturnType<IssuerInternals["relayerAuthority"]>> = null;
+    if (holder && entitled?.entitled && !control.changed) {
+      try {
+        authority = await x.relayerAuthority(binding.tokenId, holder);
+      } catch {
+        return error("read_failed");
+      }
+    }
+    const readKey = entitled?.entitled ? `${entitled.via}:${holder!.toLowerCase()}:${control.key}:${authority ? `${authority.as}:${authority.relayer.toLowerCase()}` : "-"}` : "none";
     // The query string is part of what was asked: an issuer may put a
     // harmless choice there (which poll, which slot), and a tap that names
     // another choice is another request.
@@ -587,6 +614,19 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
         // again when the entitlement came back.
         await x.lost(record);
         return error("not_owner");
+      }
+      // The account still holds, but another party controls it now: the
+      // link was issued to the previous controller and authorizes nobody.
+      // The issuer just read the change, so it retires the pass now.
+      if (control.changed) {
+        await x.controllerLost(record);
+        return error("not_owner");
+      }
+      if (authority) {
+        const how = authority.as === "owner" ? "owns this token" : authority.as === "approved" ? "is approved for this token" : "is approved for all of the owner's tokens";
+        return error("relayer_has_authority", {
+          message: `The relayer that sends this action (${authority.relayer}) ${how}, so it is not limited to what a pass link may do. Remove that approval, or use the signed action.`,
+        });
       }
       return execute(def, {
         tokenId: binding.tokenId,
@@ -618,6 +658,17 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     }
     if (!entitled.entitled) {
       await x.lost(record);
+      return error("not_owner");
+    }
+    // As on a link: the same account under another controller.
+    let control;
+    try {
+      control = await x.controllerCheck(record);
+    } catch {
+      return error("read_failed");
+    }
+    if (control.changed) {
+      await x.controllerLost(record);
       return error("not_owner");
     }
     const content = await x.renderContent(record, holder, false);
