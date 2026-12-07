@@ -141,6 +141,10 @@ contract ERC1155WalletPassTest is Test {
         empty.passURI(1);
         vm.expectEmit(false, false, false, true);
         emit PassBaseURIUpdated(BASE);
+        // And the standard's signal over the whole id space: every id's
+        // passURI moved.
+        vm.expectEmit(false, false, false, true);
+        emit BatchPassUpdate(0, type(uint256).max);
         empty.setPassBaseURI(BASE);
         assertEq(empty.passURI(1), string.concat(BASE, "1"));
         assertEq(empty.passBaseURI(), BASE);

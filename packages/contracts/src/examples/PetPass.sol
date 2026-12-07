@@ -30,7 +30,10 @@ import {BoundedAction} from "../utils/BoundedAction.sol";
 ///    remedy (the first also covers relayers the issuer appoints later).
 ///  The owner (or an approved account) may also call the care functions
 ///  directly; that signed path is not rate limited, because it carries the
-///  owner's own authority rather than a bearer link's.
+///  owner's own authority rather than a bearer link's. An account that is
+///  an action operator never takes that path, whatever else it is: a
+///  relayer the holder approved, or one that owns the token, stays within
+///  the bound and stays revocable.
 ///
 ///  Death is passive: it happens when time passes, with no transaction and
 ///  so no event. Render the deadline as a relative date on the pass so the
@@ -150,11 +153,27 @@ contract PetPass is ERC721WalletPass, BoundedAction, Ownable {
 
     // Internals
 
+    /// @dev Whether `account` is an action operator for any of the cares
+    ///  (appointed for all actions, or for one of them).
+    function _isCareOperator(address account) internal view returns (bool) {
+        return isActionOperatorFor(account, FEED) || isActionOperatorFor(account, WATER)
+            || isActionOperatorFor(account, PLAY);
+    }
+
     function _care(uint256 tokenId, bytes32 action) internal {
         address holder = _requireOwned(tokenId);
-        // Owner or approved account: the signed path, not rate limited.
-        // Anyone else must be an operator within the action's bound.
-        if (!_isAuthorized(holder, msg.sender, tokenId)) {
+        // An action operator is ALWAYS held to the action's bound, even when
+        // it is also the owner or approved: it acts for bearer links, and a
+        // holder who approves the relayer (one `setApprovalForAll`) must not
+        // thereby lift the bound, or their own revocation, from those links.
+        // The signed path, not rate limited, is for an owner or approved
+        // account that is NOT an operator. Anyone else is refused by the
+        // bound check as an unauthorized operator.
+        // "Operator" means for ANY care, not only this one: a relayer
+        // appointed for feeding alone and then approved by the holder must
+        // not water or play as the holder. It meets the bound check for the
+        // care it calls, which refuses a care it was not appointed for.
+        if (_isCareOperator(msg.sender) || !_isAuthorized(holder, msg.sender, tokenId)) {
             _consumeBoundedAction(action, tokenId, msg.sender, 0);
         }
         if (block.timestamp > diesAt(tokenId)) revert PetIsDead(tokenId);

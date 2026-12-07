@@ -37,6 +37,7 @@ const CONTRACTS = [
   ["MockERC20.sol", "MockERC20"],
   ["MockERC721.sol", "MockERC721"],
   ["MockSmartAccount.sol", "MockSmartAccount"],
+  ["MockTokenBoundAccount.sol", "MockTokenBoundAccount"],
 ];
 
 if (!existsSync(outDir)) {
