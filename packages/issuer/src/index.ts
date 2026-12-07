@@ -98,6 +98,7 @@ export {
 export {
   DELEGATE_REGISTRY_V2,
   delegateRegistryAbi,
+  isNonexistentRevertData,
   isNonexistentTokenRevert,
   isRevert,
   publicClientChainReader,
@@ -105,6 +106,17 @@ export {
   type ReadBlockTag,
   type ReadContractClient,
 } from "./chain.js";
+export {
+  erc6551AccountAbi,
+  erc6551Controller,
+  isContractAccountCode,
+  publicClientIsContractAccount,
+  sameController,
+  type ContractAccountsConfig,
+  type ControllerReader,
+  type Erc6551ControllerOptions,
+  type GetCodeClient,
+} from "./controller.js";
 export {
   anyOf,
   checkEntitlement,
@@ -123,9 +135,23 @@ export {
 export {
   eoaSignatureVerifier,
   publicClientSignatureVerifier,
+  signedByOwnKey,
+  VerifierUnavailable,
   type SignatureVerifier,
+  type SignatureVerifierOptions,
   type VerifyMessageClient,
 } from "./signature.js";
+export {
+  executionReverted,
+  findCause,
+  FORWARD_STATICCALL,
+  revertDataOf,
+  saysRevertPhrase,
+  STATICCALL_RAN_MARKER,
+  staticCallNoLookup,
+  type CallClient,
+  type StaticCallResult,
+} from "./staticCall.js";
 export { MAX_BODY_BYTES } from "./http.js";
 export { authorize, type AuthorizeDeps, type AuthorizeInput, type AuthorizeResult } from "./authorize.js";
 export {
