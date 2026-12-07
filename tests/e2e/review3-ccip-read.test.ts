@@ -35,8 +35,8 @@ import { ROOT, deploy, newActor, send, startAnvil, startServer, type Actor, type
 ///  at 10:35 to 10:38 the same day (staticCall.ts), and those tests now
 ///  assert the fixed behaviour.
 ///
-///  Build the helpers first: `forge build` in packages/contracts (bytecode
-///  is read from `out`).
+///  The helper contracts' compiled bytecode is kept beside this file (see
+///  `built` below).
 
 const DAY = 86_400;
 const PURGE = "GET /internal/admin/purge?confirm=yes&x=0xc0ffee";
@@ -63,9 +63,14 @@ const preview: PassFileProvider = {
   },
 };
 
+/// The two helper contracts of packages/contracts/test/Review3OffchainAccount.sol,
+///  compiled (abi and creation bytecode). Kept beside this test so it runs
+///  on a fresh clone with no `forge build`. To rebuild after a change of
+///  that file: `forge build` in packages/contracts, then copy `abi` and
+///  `bytecode.object` of each from `out/Review3OffchainAccount.sol/`.
 function built(name: string): { abi: Abi; bytecode: Hex } {
-  const json = JSON.parse(readFileSync(join(ROOT, "packages", "contracts", "out", "Review3OffchainAccount.sol", `${name}.json`), "utf8")) as { abi: Abi; bytecode: { object: Hex } };
-  return { abi: json.abi, bytecode: json.bytecode.object };
+  const all = JSON.parse(readFileSync(join(ROOT, "tests", "e2e", "review3-offchain-account.built.json"), "utf8")) as Record<string, { abi: Abi; bytecode: Hex }>;
+  return all[name]!;
 }
 
 /// The stranger's whole request: a challenge for the address of the
