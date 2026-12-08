@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.8.0 (issuer): a pass record is written only over the one it was read from, and a reader for Safes
+## 0.8.0 (issuer), 0.7.1 (apple): a pass record is written only over the one it was read from, a reader for Safes, and Apple links with more than one query parameter
 
-Only `@erc8426/issuer` changes; the other packages stay at 0.7.0 and contracts at 0.6.0.
+`@erc8426/issuer` goes to 0.8.0 and `@erc8426/apple` to 0.7.1; the other packages stay at 0.7.0 and contracts at 0.6.0.
+
+**Apple Wallet: a link with more than one query parameter lost every parameter after the first (apple, 0.1.0 to 0.7.0).** Reported by an integrator, then reproduced on an iPhone before anything was changed. The link on the back of a pass is an anchor, and its address and text were HTML escaped. Wallet does not decode `&amp;`: `?a=1&b=2` was opened as `?a=1&amp;b=2`, and a label "Fish & chips" was shown as "Fish &amp;amp; chips". Now `&` is written as it is; in the address `"`, `<` and `>` are percent-encoded, and in the text `<` and `>` are escaped (those Wallet does decode). The links the issuer makes itself have no query string and were not affected. If you worked around it by building the anchor yourself, you can stop.
 
 Found while testing an idea from the Ethereum Magicians thread (posts 52 and 53), and by independent reviews of each version of this change. Each finding was reproduced by a test before anything was changed.
 
