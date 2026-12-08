@@ -7,7 +7,7 @@ The issuer and the Apple web service are Fetch API handlers (`Request` in, `Resp
 | State | Package | Requirement |
 | - | - | - |
 | Nonces | issuer | Shared across instances with an **atomic read and delete** (`getDel`). Otherwise a nonce spent on one instance stays live on another. |
-| Pass records and link bindings | issuer | Shared, durable. `kvStores(kv, { chainId, contract })` covers nonces, records and links, keyed per collection. The record also carries the rate per pass and the mark of an update that was put off, so store it whole. |
+| Pass records and link bindings | issuer | Shared, durable. `kvStores(kv, { chainId, contract })` covers nonces, records and links, keyed per collection. The record also carries the rate per pass and the mark of an update that was put off, so store it whole. With more than one instance give the key-value store `compareAndSet` (a pass store of your own: `replace` and `create`), so that a record is written only over the one it was read from. |
 | Apple pass records and device registrations | apple | Durable `ApplePassStore`. Records hold `PassContent`; serialize `Date` and `Uint8Array` values. |
 | Google object records | google | Durable `GoogleObjectStore` (get, put, delete), so object ids survive restarts. |
 
@@ -103,7 +103,7 @@ export default {
 };
 ```
 
-- **Nonces must not live in Workers KV.** KV is eventually consistent and has no atomic read and delete. Put nonces in a Durable Object or Upstash: `stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`. Links can live in KV. Pass records can too, at a cost you should choose knowingly: KV has no set operations and its reads can be a minute old, so the issuer keeps no rate per pass on it. Every signal is then rendered and pushed, as 0.5.3 did, and the issuer says so once at start. Put the pass records in the Durable Object or in Upstash as well (`passes: kvStores(upstash, scope).passes`) to have the rate.
+- **Nonces must not live in Workers KV.** KV is eventually consistent and has no atomic read and delete. Put nonces in a Durable Object or Upstash: `stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`. Links can live in KV. Workers KV has no atomic compare and set either, so pass records there keep the race between two requests about one pass that 0.8.0 closes elsewhere: prefer Upstash or a Durable Object for them. Pass records can too, at a cost you should choose knowingly: KV has no set operations and its reads can be a minute old, so the issuer keeps no rate per pass on it. Every signal is then rendered and pushed, as 0.5.3 did, and the issuer says so once at start. Put the pass records in the Durable Object or in Upstash as well (`passes: kvStores(upstash, scope).passes`) to have the rate.
 - **Apple needs Node.** `@erc8426/apple` uses `node:http2` for APNs, and pass signing uses `node-forge` over Node buffers. Workers do not provide `node:http2`. Run the Apple provider and web service on a Node host, or run the whole issuer there if you serve Apple passes.
 - **Google on Workers** uses `jose` (Web Crypto) and `node:crypto` helpers; it should run under the `nodejs_compat` flag but has not been verified there.
 - **Events:** a Cron Trigger that reads logs since the last block, or an indexer webhook into a Worker route.

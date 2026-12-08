@@ -376,11 +376,14 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // A first claim rotates before the manifest is built. Another entitled
     // account under an additive policy shares the holder of record's pass,
     // so the pass is always rendered for the holder of record.
-    const record = await x.recordIssuance(tokenId, result.account, result.block, { ownKey: result.ownKey });
+    const record = await x.recordIssuance(tokenId, result.account, result.block, { ownKey: result.ownKey, message: proof.proof.message, signature: proof.proof.signature });
     const built = await x.buildManifest(record, record.lastIssuedTo ?? result.account);
-    // As on a download: a manifest built for a pass that went dark or was
-    // retired meanwhile is not handed out.
-    if (!(await x.settled(record))) return error("not_owner");
+    // A manifest built for a pass that was replaced meanwhile would hand out
+    // dead links. That says nothing about the claimer, who tries again; one
+    // who lost the token is refused by that claim's own read.
+    const now = await x.settled(record);
+    if (now === "replaced") return error("read_failed");
+    if (now === "dark") return error("not_owner");
     return json(200, built);
   }
 
@@ -618,10 +621,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
       // The account still holds, but another party controls it now: the
       // link was issued to the previous controller and authorizes nobody.
       // The issuer just read the change, so it retires the pass now.
-      if (control.changed) {
-        await x.controllerLost(record);
-        return error("not_owner");
-      }
+      if (control.changed) return error(await x.controllerLost(record));
       if (authority) {
         const how = authority.as === "owner" ? "owns this token" : authority.as === "approved" ? "is approved for this token" : "is approved for all of the owner's tokens";
         return error("relayer_has_authority", {
@@ -667,16 +667,13 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     } catch {
       return error("read_failed");
     }
-    if (control.changed) {
-      await x.controllerLost(record);
-      return error("not_owner");
-    }
+    if (control.changed) return error(await x.controllerLost(record));
     const content = await x.renderContent(record, holder, false);
     const file = await provider.passFile({ token: x.token(record.tokenId), owner: holder, content });
     // The record was read before the chain was. If the pass went dark or was
     // retired while this request rendered it live, the live file is not
     // served, and the provider is told the dark pass again.
-    if (!(await x.settled(record))) return error("not_owner");
+    if ((await x.settled(record)) !== "live") return error("not_owner");
     const headers: Record<string, string> = { "Content-Type": file.contentType, "Cache-Control": "no-store" };
     if (file.filename) headers["Content-Disposition"] = `attachment; filename="${file.filename.replace(/["\\\r\n]/g, "")}"`;
     return new Response(typeof file.body === "string" ? file.body : new Uint8Array(file.body), { status: 200, headers });

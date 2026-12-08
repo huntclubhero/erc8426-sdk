@@ -107,11 +107,17 @@ export {
   type ReadContractClient,
 } from "./chain.js";
 export {
+  contractAccountController,
+  MAX_OWNERS_FOLLOWED,
   erc6551AccountAbi,
   erc6551Controller,
   isContractAccountCode,
+  ownersLost,
   publicClientIsContractAccount,
+  safeOwnersAbi,
   sameController,
+  type AccountControl,
+  type AccountOwners,
   type ContractAccountsConfig,
   type ControllerReader,
   type Erc6551ControllerOptions,

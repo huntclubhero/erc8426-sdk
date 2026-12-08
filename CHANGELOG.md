@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.8.0 (issuer): a pass record is written only over the one it was read from, and a reader for Safes
+
+Only `@erc8426/issuer` changes; the other packages stay at 0.7.0 and contracts at 0.6.0.
+
+Found while testing an idea from the Ethereum Magicians thread (posts 52 and 53), and by independent reviews of each version of this change. Each finding was reproduced by a test before anything was changed.
+
+**Two requests about one pass at the same moment (issuer). Add one line to your key-value store to get this.** The issuer reads a pass record, asks the chain, and writes the record back, and through 0.7.0 the later write won. Where a token or a contract account changed hands in that moment, a late write could undo what another request had just been served. Reproduced on 0.7.0, each with two requests in the same moment: a token sold from one contract account to another while both claimed, and both were served the same links; a token bound account was sold, the seller claimed through a node behind the sale, and was served the links of the pass the buyer had just claimed, while the buyer was refused; and a tap on the old link, as the buyer claimed, retired the buyer's new pass.
+
+- New, optional: `KeyValueStore.compareAndSet`, and for a pass store of your own `PassStore.replace`. A write that would land over another one's is refused, and the issuer looks again; after eight looks the request is 503 `read_failed`. **`kvStores` on a key-value store without `compareAndSet` keeps the race** (it gets the fix for first claims below, and the issuer says so once at startup through `onWarning`). The README has the line for ioredis and for Upstash. `memoryStores` has it.
+- New, optional: `PassStore.create`. Claims that arrive together for a pass that does not exist yet are served one pass. Through 0.7.0 one of them was served links that were dead on arrival (ERC-721) or refused 403 (ERC-1155). `kvStores` has it with no change of yours.
+- A claim whose pass is replaced while it is being answered is 503 `read_failed` where the issuer sees it, which on a store without `replace` it cannot always. Through 0.7.0 it was served dead links (ERC-721) or refused as `not_owner` (ERC-1155).
+- A pass store of your own that has `replace` needs `create` too; the issuer refuses to start otherwise.
+- `PassRecord.revision` counts the writes. A store with a column for each member must keep it, and `owners` below.
+
+**A reader for Safes (issuer, opt in).** `contractAccountController(publicClient)` for the option `contractAccounts.readController` of 0.7.0. It follows token bound accounts, as `erc6551Controller` does, and the owners of a Safe, also of a Safe that controls a token bound account. An owner who leaves, or a threshold that is raised, ends the pass. An owner who is added ends nothing, and the same people claiming again reset nothing. It asks the Safe and needs nobody's signature, so it also follows an owner who was shown the card and never signed. See "Contract accounts whose controller changes" in `docs/security.md`, with what it does not see.
+
+- `ControllerReader` may answer `{ controller, owners }`. A reader that answers an address or null is unchanged; code of yours that calls a `ControllerReader` has the new answer in its type.
+- A Safe with another Safe or a token bound account among its owners: the people behind that owner are not seen, so each claim by such a Safe rotates its pass, as with `erc6551Controller`.
+- When an owner left, the old card says that its links were reset and not that the token was transferred.
+- A tap or a download that a lagging node answers, from a state older than the pass, is 503 `read_failed` and no longer 403 `not_owner`. This holds for `erc6551Controller` too.
+
+**Upgrading.**
+
+- With `contractAccounts.readController` set, `erc6551Controller` included, a tap or a download answered from a state older than the pass is now 503 `read_failed` with `Retry-After`, where it was 403 `not_owner`.
+- Cloudflare Workers KV has no atomic compare and set, so pass records there keep the race. Keep them in Upstash or a Durable Object.
+- A list of more than 32 owners is not followed: each claim by such an account rotates its pass.
+- Roll the new version out everywhere first, then set `contractAccountController`. A 0.7.0 instance on the same store stores no owners.
+- A store of your own that puts its `put` in place of ours (a spread, an assignment, an object that inherits from it) is called for every write, as before, and does not get the new protection until it has `replace` and `create` too.
+- With `compareAndSet` each write of a record is two commands to the store, where it was one. An ERC-721 claim and download read the record once more.
+- Switching a Safe's pass from no reader, or from `erc6551Controller`, resets it once, at its next claim.
+
 ## 0.7.0 (every package to 0.7.0, contracts to 0.6.0): contract accounts, and a signature check that asks the account itself
 
 Fixes from an outside review (2026-12), and from an independent review of those fixes. Each finding was reproduced by a test before anything was changed.

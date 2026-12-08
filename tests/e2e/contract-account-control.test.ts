@@ -439,7 +439,8 @@ describe("contractAccounts.readController: a controller change is a loss of enti
 
       lagging = true;
       const res = await w.post(bobLink);
-      expect(res.status).toBe(403);
+      // Not "not_owner": the read is older than Bob's pass.
+      expect(res.status).toBe(503);
       lagging = false;
 
       // Bob's pass is untouched: same serial, same link, and it works.

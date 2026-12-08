@@ -1032,20 +1032,56 @@ function onOneStore(overrides: Partial<CreateIssuerOptions> = {}) {
   return { clock, chain, kv, stores, shown, notified, instance };
 }
 
+/// A store is written in one of two ways: over the revision that was read
+///  (`replace`), or, on a store that has none, by the later write winning
+///  (`put`). What is held back or counted here is the write, whichever it is,
+///  and the tests named by `both` run on each kind of store.
+let written: "over what was read" | "the later write wins" = "over what was read";
+function both(name: string, run: () => Promise<void>, timeout?: number) {
+  for (const way of ["over what was read", "the later write wins"] as const) {
+    it(
+      `${name} (a store written so: ${way})`,
+      async () => {
+        written = way;
+        try {
+          await run();
+        } finally {
+          written = "over what was read";
+        }
+      },
+      timeout,
+    );
+  }
+}
+function onWrite(inner: PassStore, before: (record: PassRecord) => Promise<void>): PassStore {
+  // A spread leaves the store's own atomic writes behind (see stores.ts).
+  const { replace, create, ...rest } = inner;
+  const put = async (record: PassRecord) => {
+    await before(record);
+    return inner.put(record);
+  };
+  if (written === "the later write wins") return { ...rest, put };
+  return {
+    ...rest,
+    put,
+    create: create!,
+    replace: async (record, read) => {
+      await before(record);
+      return replace!(record, read);
+    },
+  };
+}
+
 /// A pass store that counts what it is asked: reads and writes of records,
 ///  and calls on the owed ledger (marks added, marks removed, lists read).
 function countingStores() {
   const inner = memoryStores();
   const counts = { gets: 0, puts: 0, owes: 0, settles: 0, lists: 0 };
   const passes = {
-    ...inner.passes,
+    ...onWrite(inner.passes, async () => void counts.puts++),
     async get(key: string) {
       counts.gets++;
       return inner.passes.get(key);
-    },
-    async put(record: PassRecord) {
-      counts.puts++;
-      return inner.passes.put(record);
     },
     async owe(key: string, mark: string) {
       counts.owes++;
@@ -1469,7 +1505,7 @@ describe("the rate per pass: an update that was put off does not depend on the p
 });
 
 describe("the rate per pass: what a signal costs", () => {
-  it("a signal that is put off costs one read of its record and one mark beside it; its second writes the record once", async () => {
+  both("a signal that is put off costs one read of its record and one mark beside it; its second writes the record once", async () => {
     const { stores, counts, reset } = countingStores();
     const h = harness({ stores });
     await issuePassTo(h, newSigner());
@@ -1491,7 +1527,7 @@ describe("the rate per pass: what a signal costs", () => {
     expect(counts.settles).toBe(1);
   });
 
-  it("an update costs four reads and two writes of its record, and three calls on the ledger; the update of a signal that was put off, one read of the record less and one of the ledger more", async () => {
+  both("an update costs four reads and two writes of its record, and three calls on the ledger; the update of a signal that was put off, one read of the record less and one of the ledger more", async () => {
     const { stores, counts, reset } = countingStores();
     const h = harness({ stores });
     await issuePassTo(h, newSigner());
@@ -2049,6 +2085,7 @@ describe("the rate per pass: the two switches, and a store that does not keep th
     const warnings: string[] = [];
     const passes = {
       ...inner.passes,
+      replace: undefined,
       async put(record: PassRecord) {
         // What a table with the columns of 0.5.3 would write.
         const { renderedAt: _r, pushedDigest: _d, pushedAt: _a, ...known } = record;
@@ -2080,6 +2117,7 @@ describe("the rate per pass: the two switches, and a store that does not keep th
       let left = overwrites;
       const passes = {
         ...inner.passes,
+        replace: undefined,
         async put(record: PassRecord) {
           await inner.passes.put(record);
           if (left === 0 || record.renderedAt === undefined) return;
@@ -2097,7 +2135,9 @@ describe("the rate per pass: the two switches, and a store that does not keep th
       await h.issuer.onPassUpdate(TOKEN_ID);
       // The second signal was put off: the rate is kept, and nobody was told otherwise.
       expect(h.shown.renders, String(overwrites)).toHaveLength(1);
-      expect(warnings, String(overwrites)).toEqual([]);
+      // (But for the one every store without `replace` is told at startup.)
+      expect(warnings.filter((w) => !w.includes("has no replace")), String(overwrites)).toEqual([]);
+      expect(warnings, String(overwrites)).toHaveLength(1);
       await pass(h, INTERVAL_MS);
       expect(pushed(h.notified).map(stateOf)).toEqual(["a", "b"]);
     }
@@ -2114,16 +2154,12 @@ describe("the rate per pass: what a pass is owed is not in its record, so no wri
     const held = { writes: 0, hold: null as Promise<void> | null, release: () => {} };
     const slow: IssuerStores = {
       ...s.stores,
-      passes: {
-        ...s.stores.passes,
-        async put(record) {
-          if (held.hold && record.pushedDigest !== undefined) {
-            held.writes++;
-            await held.hold;
-          }
-          return s.stores.passes.put(record);
-        },
-      },
+      passes: onWrite(s.stores.passes, async (record) => {
+        if (held.hold && record.pushedDigest !== undefined) {
+          held.writes++;
+          await held.hold;
+        }
+      }),
     };
     const warnings: string[] = [];
     const onWarning = (w: string) => void warnings.push(w);
@@ -2131,7 +2167,7 @@ describe("the rate per pass: what a pass is owed is not in its record, so no wri
   }
 
   for (const by of ["timer", "sweep"] as const) {
-    it(`a whole record that another instance writes late takes nothing off what the pass is owed: the ${by} makes the update`, async () => {
+    both(`a whole record that another instance writes late takes nothing off what the pass is owed: the ${by} makes the update`, async () => {
       const t = withSlowWriter();
       await issuePassTo(t.a, newSigner());
       t.held.hold = new Promise((resolve) => (t.held.release = resolve));
@@ -2163,7 +2199,7 @@ describe("the rate per pass: what a pass is owed is not in its record, so no wri
     });
   }
 
-  it("ERC-1155: a transfer log from a block the account did not hold at replaces its acquisition URLs and leaves what the pass is owed", async () => {
+  both("ERC-1155: a transfer log from a block the account did not hold at replaces its acquisition URLs and leaves what the pass is owed", async () => {
     class Chain extends FakeChain1155 {
       emptyAt = new Set<string>();
       override async balanceOf(token: TokenRef, account: Address, blockNumber?: bigint): Promise<bigint> {
@@ -2281,23 +2317,19 @@ describe("the rate per pass: what a pass is owed is not in its record, so no wri
 });
 
 describe("the rate per pass: one instance has a pass's turn at a time", () => {
-  it("of two instances that find a pass due in one moment, one renders and the other stands back: its signal is answered when the interval ends", async () => {
+  both("of two instances that find a pass due in one moment, one renders and the other stands back: its signal is answered when the interval ends", async () => {
     const s = onOneStore();
     s.shown.state = "1";
     // Instance A's write of the stamp can be held in flight, so that B reads the record without it.
     const held = { hold: null as Promise<void> | null, release: () => {}, writes: 0 };
     const slow: IssuerStores = {
       ...s.stores,
-      passes: {
-        ...s.stores.passes,
-        async put(record) {
-          if (held.hold && record.renderedAt !== undefined) {
-            held.writes++;
-            await held.hold;
-          }
-          return s.stores.passes.put(record);
-        },
-      },
+      passes: onWrite(s.stores.passes, async (record) => {
+        if (held.hold && record.renderedAt !== undefined) {
+          held.writes++;
+          await held.hold;
+        }
+      }),
     };
     const a = s.instance({ stores: slow });
     const b = s.instance();
@@ -2384,21 +2416,17 @@ describe("the rate per pass: one instance has a pass's turn at a time", () => {
     expect(await owedMarks(s.stores)).toEqual([]);
   });
 
-  it("a signal's writes of the record keep to the pass's turn in this process: the stamp of one and the updatedAt of the next are both kept", async () => {
+  both("a signal's writes of the record keep to the pass's turn in this process: the stamp of one and the updatedAt of the next are both kept", async () => {
     const inner = memoryStores();
     // The write of the stamp can be held in flight.
     let hold: Promise<void> | null = null;
     let held = 0;
-    const passes = {
-      ...inner.passes,
-      async put(record: PassRecord) {
-        if (hold && record.renderedAt !== undefined) {
-          held++;
-          await hold;
-        }
-        return inner.passes.put(record);
-      },
-    };
+    const passes = onWrite(inner.passes, async (record) => {
+      if (hold && record.renderedAt !== undefined) {
+        held++;
+        await hold;
+      }
+    });
     const h = harness({ stores: { ...inner, passes } });
     await issuePassTo(h, newSigner());
     let release = () => {};
@@ -3245,6 +3273,8 @@ function fleet() {
       ...base.passes,
       get: (key) => call("get", key, () => base.passes.get(key)),
       put: (record) => call("put", record.tokenId, () => base.passes.put(record)),
+      replace: (record, read) => call("put", record.tokenId, () => base.passes.replace!(record, read)),
+      create: (record) => base.passes.create!(record),
       owe: (key, mark) => call("owe", key, () => base.passes.owe!(key, mark)),
       owedMarks: (key) => call("owedMarks", key, () => base.passes.owedMarks!(key)),
       settleOwed: (key, marks) => call("settleOwed", key, () => base.passes.settleOwed!(key, marks)),
@@ -3549,18 +3579,13 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     const gate = { hold: null as Promise<void> | null, held: 0, release: () => {} };
     const slow: IssuerStores = {
       ...base,
-      passes: {
-        ...base.passes,
-        async put(record) {
-          if (gate.hold && holds(record)) {
-            gate.held++;
-            const hold = gate.hold;
-            gate.hold = null;
-            await hold;
-          }
-          return base.passes.put(record);
-        },
-      },
+      passes: onWrite(base.passes, async (record) => {
+        if (!gate.hold || !holds(record)) return;
+        gate.held++;
+        const hold = gate.hold;
+        gate.hold = null;
+        await hold;
+      }),
     };
     const pushes: Array<{ by: string; serial: string; voided: boolean; shows: string | undefined }> = [];
     const providers = (by: string): IssuerProvider[] => [
@@ -3580,7 +3605,7 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     return { clock, chain, base, gate, pushes, shown, a, b, arm };
   }
 
-  it("a sale that another instance rotates for while a signal's update writes its stamp: the old card is pushed nothing live after its voided push, and the record ends on a card issued to nobody", async () => {
+  both("a sale that another instance rotates for while a signal's update writes its stamp: the old card is pushed nothing live after its voided push, and the record ends on a card issued to nobody", async () => {
     const t = twoOnOneStore((record) => record.renderedAt !== undefined && record.pushedDigest === undefined);
     const [seller, buyer] = [newSigner(), newSigner()];
     await issuePassTo(t.a, seller);
@@ -3610,7 +3635,7 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     expect(await t.base.passes.owed!()).toEqual([]);
   });
 
-  it("ERC-1155: a lost holding that another instance retires while a signal's update writes its stamp: the old card is pushed nothing live after its voided push, and the record ends on a card issued to nobody", async () => {
+  both("ERC-1155: a lost holding that another instance retires while a signal's update writes its stamp: the old card is pushed nothing live after its voided push, and the record ends on a card issued to nobody", async () => {
     const chain = new FakeChain1155();
     const t = twoOnOneStore((record) => record.renderedAt !== undefined && record.pushedDigest === undefined, { standard: "erc1155", chain });
     const [alice, bob] = [newSigner(), newSigner()];
@@ -3638,7 +3663,7 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     expect(after.lastIssuedTo).toBeNull();
   });
 
-  it("ERC-1155: a pass that another instance takes dark while a transfer's update writes its stamp: the update reads the balance again in its turn, nothing live follows the dark push, and the record stays dark", async () => {
+  both("ERC-1155: a pass that another instance takes dark while a transfer's update writes its stamp: the update reads the balance again in its turn, nothing live follows the dark push, and the record stays dark", async () => {
     const chain = new FakeChain1155();
     const t = twoOnOneStore((record) => record.renderedAt !== undefined && record.pushedDigest === undefined, { standard: "erc1155", ...signedOnly, chain });
     const [alice, bob] = [newSigner(), newSigner()];
@@ -3667,7 +3692,7 @@ describe("the rate per pass: a rotation on another instance is never undone by a
     expect((await t.base.passes.get(key))!.dark).toBe(true);
   });
 
-  it("a sale that another instance rotates for while an update writes its digest, after its push: nothing live follows the voided push, and the token's next signal leaves the record on a card issued to nobody", async () => {
+  both("a sale that another instance rotates for while an update writes its digest, after its push: nothing live follows the voided push, and the token's next signal leaves the record on a card issued to nobody", async () => {
     const t = twoOnOneStore((record) => record.pushedDigest !== undefined);
     const [seller, buyer] = [newSigner(), newSigner()];
     await issuePassTo(t.a, seller);

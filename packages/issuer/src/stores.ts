@@ -97,6 +97,16 @@ export interface PassRecord {
   ///  now acts for it. Removed with the holder (an observed transfer, a
   ///  burn) and replaced by a claim.
   controller?: Address | null;
+  /// Only with a `contractAccounts.readController` that names owners: the
+  ///  owners of `of` (or of the contract that controls it) when the pass was
+  ///  last claimed, and how many of them had to sign. `of` is
+  ///  the account it was read for: an instance of an earlier version copies
+  ///  members it does not know, and the owners of a seller say nothing about
+  ///  the buyer's pass.
+  owners?: { of: Address; list: Address[]; threshold: number };
+  /// Counts the writes of this record by 0.8.0 on, on a store with `replace`.
+  ///  Absent is 0.
+  revision?: number;
   /// Capability action name to the SEED of its current link. The token in
   ///  the holder's URL is derived from the seed with `linkSecret` and is
   ///  never stored, so a read of this record yields no link.
@@ -170,11 +180,37 @@ export interface PassStore {
   ///  then renders and pushes for every signal, and says so once through
   ///  `onWarning`.
   put(record: PassRecord): Promise<void>;
+  /// OPTIONAL: store a record only where there is none under its key, in one
+  ///  atomic step (SQL `INSERT ... ON CONFLICT DO NOTHING`, Redis `SET NX`),
+  ///  and say whether it was stored. Two claims that arrive together for a
+  ///  pass that does not exist yet each find no record. With this one of
+  ///  them makes it and the other is served the same one, on any number of
+  ///  instances. Without it that holds within one instance only. REQUIRED
+  ///  of a store that has `replace`.
+  create?(record: PassRecord): Promise<boolean>;
+  /// OPTIONAL: store `record` only where what is stored under its key is still
+  ///  `read`, the record as `get` returned it, in one atomic step, and say
+  ///  whether it was stored. Compare the whole record where you can: in SQL,
+  ///  with the record in one jsonb column, `UPDATE ... SET record = $3 WHERE
+  ///  key = $1 AND record = $2::jsonb`. With a column for each member compare
+  ///  `revision` (an integer column, handed back by `get` as a number), which
+  ///  every write by this version moves, and mind the rows
+  ///  an earlier version wrote, which have none: `WHERE key = $1 AND
+  ///  COALESCE(revision, 0) = $2`, with `$2` as `read.revision ?? 0`. (An
+  ///  instance of 0.7.0 on the same table does not move it: there, do not run
+  ///  the two versions side by side.)
+  ///
+  ///  The issuer reads a record, asks the chain, and writes it back; with this
+  ///  a write that would land over another one's is refused, and the issuer
+  ///  looks again. Without it the later write wins: in the moment a token or
+  ///  an account changes hands, a late write by one request can undo the claim
+  ///  another was just served.
+  replace?(record: PassRecord, read: PassRecord): Promise<boolean>;
   /// OPTIONAL, all four or none: the owed ledger of the rate per pass
   ///  (`updateRate`). A pass that is owed an update (a signal that was put
   ///  off, a render in flight, a try that failed) has a mark here, BESIDE
-  ///  its record and never in it. There is no compare and set on a record,
-  ///  so two instances that each read a record, change it and write it back
+  ///  its record and never in it. Without `replace` there is no compare and set
+  ///  on a record, so two instances that each read a record, change it and write it back
   ///  whole can undo one another; a mark kept in the record could be taken
   ///  off that way and the update lost with it. Marks are strings the issuer
   ///  makes up, each one of a kind, so adding one and removing another never
@@ -254,6 +290,27 @@ export interface MemoryStoreOptions {
 /// Sweep expired entries at most this often, so issuing stays O(1) amortized.
 const SWEEP_INTERVAL_MS = 1000;
 
+/// The atomic writes of a store made here belong to its own `put`. A store
+///  built on it with another `put` (a spread, an assignment, an object that
+///  inherits from it) has no writes that go around that `put`, as it had none
+///  before 0.8.0. To keep them, give it `create` and `replace` as well.
+function withAtomicWrites(passes: PassStore, atomic: Pick<PassStore, "create" | "replace">): PassStore {
+  const own = passes.put;
+  for (const [name, value] of Object.entries(atomic)) {
+    Object.defineProperty(passes, name, {
+      configurable: true,
+      enumerable: false,
+      get(this: PassStore) {
+        return this.put === own ? value : undefined;
+      },
+      set(this: PassStore, given: unknown) {
+        Object.defineProperty(this, name, { value: given, configurable: true, enumerable: true, writable: true });
+      },
+    });
+  }
+  return passes;
+}
+
 /// In-memory stores for a single process: development, tests, and
 ///  deployments that run exactly one instance. With more than one instance
 ///  the nonce store MUST be shared, or a nonce spent on one instance is
@@ -300,7 +357,8 @@ export function memoryStores(options: MemoryStoreOptions = {}): IssuerStores {
         return now() < entry.evictAt ? entry.record : null;
       },
     },
-    passes: {
+    passes: withAtomicWrites(
+      {
       async get(key) {
         const r = passes.get(key);
         return r ? structuredClone(r) : null;
@@ -331,7 +389,23 @@ export function memoryStores(options: MemoryStoreOptions = {}): IssuerStores {
       async accounts(tokenId) {
         return [...passes.values()].filter((r) => r.tokenId === tokenId && r.account && r.lastIssuedTo !== null).map((r) => r.account!);
       },
-    },
+      },
+      {
+        async create(record) {
+          const key = passRecordKey(record);
+          if (passes.has(key)) return false;
+          passes.set(key, structuredClone(record));
+          return true;
+        },
+        async replace(record, read) {
+          const key = passRecordKey(record);
+          const stored = passes.get(key);
+          if (!stored || JSON.stringify(stored) !== JSON.stringify(read)) return false;
+          passes.set(key, structuredClone(record));
+          return true;
+        },
+      },
+    ),
     links: {
       async get(linkToken) {
         const b = links.get(linkToken);
@@ -367,6 +441,12 @@ export interface KeyValueStore {
   /// Atomically read and delete. Null when the key does not exist.
   getDel(key: string): Promise<string | null>;
   del(key: string): Promise<void>;
+  /// OPTIONAL. Atomically write `value` only where the key holds exactly
+  ///  `expected`, and say whether it was written. In Redis a script of one
+  ///  line: `if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET',
+  ///  KEYS[1], ARGV[2]) return 1 end return 0`. It is what `PassStore.replace`
+  ///  is made of.
+  compareAndSet?(key: string, expected: string, value: string): Promise<boolean>;
   /// OPTIONAL. Atomically add one to an integer counter, creating it at 1
   ///  with the given expiry (Redis INCR, then EXPIRE on first create), and
   ///  return the new value. `kvRateLimiter` uses it for an exact count
@@ -483,6 +563,21 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
     if (value === null || value === undefined) return null;
     return (typeof value === "string" ? JSON.parse(value) : value) as T;
   };
+  // Some clients send a write again when its reply was lost, and then hear
+  // "not written", because it was. It is ours where the row holds what was
+  // sent.
+  const holds = (raw: unknown, text: string) => raw !== null && raw !== undefined && JSON.stringify(parse<PassRecord>(raw)) === text;
+  // ERC-1155: the list of accounts after a write of a record. Two writes of
+  // one record land in order and their entries in the list may not: an
+  // account that was taken off is put back where it was issued to meanwhile.
+  const listed = async (record: PassRecord): Promise<void> => {
+    if (!record.account) return;
+    const account = record.account.toLowerCase();
+    await setIssued(record.tokenId, account, record.lastIssuedTo !== null);
+    if (record.lastIssuedTo !== null) return;
+    const now = parse<PassRecord>(await kv.get(passKey(passRecordKey(record))));
+    if (now && now.lastIssuedTo !== null) await setIssued(record.tokenId, account, true);
+  };
   const legacyPrefix = options.prefix ?? "erc8426:";
   const readLegacy = options.legacy !== false;
   // A 0.2.x pass row, moved under the scoped key the first time it is
@@ -505,7 +600,8 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
       rotatedAt: typeof old.rotatedAt === "number" ? old.rotatedAt : 0,
       migratedFrom: "0.2",
     };
-    await kv.set(passKey(tokenId), JSON.stringify(migrated));
+    // Two instances may move it at once: the first copy is the pass.
+    if (!(await kv.set(passKey(tokenId), JSON.stringify(migrated), { onlyIfAbsent: true }))) return parse<PassRecord>(await kv.get(passKey(tokenId)));
     const oldTokens = [...Object.values(old.links ?? {}), ...Object.values(old.downloads ?? {})].filter((t): t is string => typeof t === "string");
     await Promise.all([kv.del(`${legacyPrefix}pass:${tokenId}`), ...oldTokens.map((t) => kv.del(`${legacyPrefix}link:${t}`))]);
     return migrated;
@@ -524,7 +620,8 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
         return parse<NonceRecord>(await kv.getDel(nonceKey(nonce)));
       },
     },
-    passes: {
+    passes: withAtomicWrites(
+      {
       async get(key) {
         const record = parse<PassRecord>(await kv.get(passKey(key)));
         // 0.2.x rows are ERC-721 rows: a key that names an account has none.
@@ -533,8 +630,7 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
       },
       async put(record) {
         await kv.set(passKey(passRecordKey(record)), JSON.stringify(record));
-        if (!record.account) return;
-        await setIssued(record.tokenId, record.account.toLowerCase(), record.lastIssuedTo !== null);
+        await listed(record);
       },
       ...(hasSets
         ? {
@@ -571,7 +667,43 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
         const members = hasSets ? await kv.setMembers!(holdersKey(tokenId)) : await readIssued(tokenId);
         return members.map((a) => getAddress(a));
       },
-    },
+      },
+      {
+        // A new record is issued to nobody, so it changes no list of accounts.
+        // `get` has moved a 0.2.x row, if there was one, before this is asked.
+        async create(record) {
+          return kv.set(passKey(passRecordKey(record)), JSON.stringify(record), { onlyIfAbsent: true });
+        },
+        ...(typeof kv.compareAndSet === "function"
+          ? {
+              async replace(record: PassRecord, read: PassRecord) {
+                const key = passKey(passRecordKey(record));
+                const was = JSON.stringify(read);
+                const next = JSON.stringify(record);
+                const raw: unknown = await kv.get(key);
+                if (raw === null || raw === undefined || JSON.stringify(parse<PassRecord>(raw)) !== was) return false;
+                let done = await kv.compareAndSet!(key, typeof raw === "string" ? raw : was, next);
+                if (!done && typeof raw !== "string") {
+                  // A client that parses JSON on read does not say how the row
+                  // is written. One that something else wrote (a script, pretty
+                  // printed) holds the same record in other bytes and would be
+                  // refused for ever: it is written once the way `put` does.
+                  const still: unknown = await kv.get(key);
+                  if (holds(still, next)) done = true;
+                  else {
+                    if (!holds(still, was)) return false;
+                    await kv.set(key, was);
+                    done = await kv.compareAndSet!(key, was, next);
+                  }
+                }
+                if (!done && !holds(await kv.get(key), next)) return false;
+                await listed(record);
+                return true;
+              },
+            }
+          : {}),
+      },
+    ),
     links: {
       async get(linkToken) {
         return parse<LinkBinding>(await kv.get(linkKey(linkToken)));
@@ -618,6 +750,12 @@ export function memoryKv(options: { now?: () => number } = {}): KeyValueStore & 
       sweep();
       if (opts.onlyIfAbsent && live(key)) return false;
       map.set(key, { value, expiresAt: opts.ttlSeconds ? now() + opts.ttlSeconds * 1000 : null });
+      return true;
+    },
+    async compareAndSet(key, expected, value) {
+      const e = live(key);
+      if (!e || e.value !== expected) return false;
+      map.set(key, { value, expiresAt: e.expiresAt });
       return true;
     },
     async getDel(key) {

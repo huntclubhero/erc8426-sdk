@@ -315,6 +315,8 @@ interface KeyValueStore {
   set(key: string, value: string, options?: { ttlSeconds?: number; onlyIfAbsent?: boolean }): Promise<boolean>;
   getDel(key: string): Promise<string | null>; // MUST be atomic
   del(key: string): Promise<void>;
+  // Optional, and worth adding: write only where the key holds `expected`.
+  compareAndSet?(key: string, expected: string, value: string): Promise<boolean>;
   // Optional, all three or none (Redis SADD, SREM, SMEMBERS). The rate per
   // pass keeps what a pass is owed in sets: without them there is no rate.
   setAdd?(key: string, member: string): Promise<void>;
@@ -322,6 +324,8 @@ interface KeyValueStore {
   setMembers?(key: string): Promise<string[]>;
 }
 ```
+
+**Give the store `compareAndSet`, as both shims below do.** The issuer reads a pass record, asks the chain, and writes the record back. With `compareAndSet` (from which `kvStores` makes `PassStore.replace`) a write that would land over another request's is refused, and the issuer looks again. Without it the later write wins, as it did through 0.7.0: in the moment a token or a contract account changes hands, a late write by one request can undo the claim another was just served. A pass store of your own gets the same from `replace`, and from `create` for the first record of a pass; the comments on `PassStore` give the SQL. A store that puts a `put` of its own in place of ours keeps working as before and does not get it: give it `replace` and `create` too.
 
 Give the store the three set operations, as both shims below do. Without them `kvStores` has no owed ledger and the issuer keeps no rate per pass (it says so once through `onWarning`); under the ERC-1155 binding they are also what keeps the list of issued accounts right behind more than one instance.
 
@@ -342,6 +346,9 @@ const kv: KeyValueStore = {
   },
   getDel: (k) => redis.getdel(k), // Redis 6.2+
   del: async (k) => void (await redis.del(k)),
+  // A record is written only over the one it was made from.
+  compareAndSet: async (k, expected, v) =>
+    (await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2]) return 1 end return 0", 1, k, expected, v)) === 1,
   setAdd: async (k, member) => void (await redis.sadd(k, member)),
   setRemove: async (k, member) => void (await redis.srem(k, member)),
   setMembers: (k) => redis.smembers(k),
@@ -367,13 +374,15 @@ const kv: KeyValueStore = {
   },
   getDel: (k) => redis.getdel<string>(k),
   del: async (k) => void (await redis.del(k)),
+  compareAndSet: async (k, expected, v) =>
+    (await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2]) return 1 end return 0", [k], [expected, v])) === 1,
   setAdd: async (k, member) => void (await redis.sadd(k, member)),
   setRemove: async (k, member) => void (await redis.srem(k, member)),
   setMembers: (k) => redis.smembers(k),
 };
 ```
 
-Cloudflare Workers KV is eventually consistent and has no atomic read and delete, so it must not back the nonce store. Use a Durable Object or Upstash for nonces (`stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`). Pass records on Workers KV work, with one cost: it has no set operations and its reads can be a minute old, so the issuer keeps no rate per pass there (every signal is rendered and pushed, as 0.5.3 did). Put the pass records where the nonces are to have the rate.
+Cloudflare Workers KV is eventually consistent and has no atomic read and delete, so it must not back the nonce store. Use a Durable Object or Upstash for nonces (`stores: { ...kvStores(workersKv, scope), nonces: kvStores(upstash, scope).nonces }` with `scope = { chainId, contract }`). Workers KV has no atomic compare and set either, so pass records there keep the race between two requests about one pass that 0.8.0 closes elsewhere: prefer Upstash or a Durable Object for them. Pass records on Workers KV work, with one cost: it has no set operations and its reads can be a minute old, so the issuer keeps no rate per pass there (every signal is rendered and pushed, as 0.5.3 did). Put the pass records where the nonces are to have the rate.
 
 ## API
 

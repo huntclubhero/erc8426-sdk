@@ -427,7 +427,7 @@ describe("DOCUMENTED LIMIT: where the block test for a controller read does not 
     // One request reaches a node whose head is 101: it names 101 and reads Alice there.
     nodeHead = 101n;
     chain.head = 101n;
-    expect((await h.post(link)).status).toBe(403);
+    expect((await h.post(link)).status).toBe(503);
     nodeHead = 111n;
     chain.head = 111n;
     expect((await h.issuer.stores.passes.get(TOKEN_ID))!.serial).toBe(bobs.serial);
