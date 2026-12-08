@@ -27,6 +27,10 @@ export function storeKv(redis: StoreClient): KeyValueStore {
       if (o.onlyIfAbsent) opts.nx = true;
       return (await redis.set(k, v, opts)) === "OK";
     },
+    // One script, so nothing comes between the look and the write: a pass
+    // record is written only over the one it was made from.
+    compareAndSet: async (k, expected, v) =>
+      (await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2]) return 1 end return 0", [k], [expected, v])) === 1,
     getDel: (k) => redis.getdel(k),
     del: async (k) => void (await redis.del(k)),
     // Atomic set operations. The issuer's rate per pass keeps what a pass

@@ -35,7 +35,39 @@ import { executionReverted, findCause, staticCallNoLookup, type CallClient } fro
 ///  issued must not take the pass away) holds only for reads taken at the
 ///  block it names. A reader that ignores it reads at its own tag, and one
 ///  stale answer then retires the current controller's pass.
-export type ControllerReader = (account: Address, at: { blockNumber?: bigint }) => Promise<Address | null>;
+///  A reader that also knows who the owners of the account are (or of the
+///  contract at the top that controls it) answers an `AccountControl`.
+///  `claim` is set where the answer is stored with the pass, so a reader that
+///  has more to ask once than it wants to ask on every tap can ask it there.
+export type ControllerReader = (account: Address, at: { blockNumber?: bigint; claim?: boolean }) => Promise<Address | null | AccountControl>;
+
+/// Who controls an account, where that is more than one address.
+export interface AccountControl {
+  /// As a plain answer: the controller's address, or null when the account
+  ///  has none other than itself (a Safe that holds the token directly).
+  controller: Address | null;
+  /// The owners of the account, or of its controller, and how many of them
+  ///  have to sign. Absent when it is no account with owners.
+  owners?: AccountOwners;
+  /// False when the reader knows that control can change in a way it will not
+  ///  see. Every claim by such an account rotates its pass, as for one whose
+  ///  controller reads null.
+  followed?: false;
+}
+export interface AccountOwners {
+  list: readonly Address[];
+  threshold: number;
+}
+
+/// Whether somebody who may have been served under `stored` could no longer
+///  claim: an owner is gone, or more signatures are asked for than then. An
+///  owner who was ADDED takes nothing from anybody. Who of the owners holds
+///  a card is not known, so every one of them counts.
+export function ownersLost(stored: AccountOwners, fresh: AccountOwners | undefined): boolean {
+  if (!fresh || fresh.threshold > stored.threshold) return true;
+  const now = new Set(fresh.list.map((o) => o.toLowerCase()));
+  return stored.list.some((o) => !now.has(o.toLowerCase()));
+}
 
 export interface ContractAccountsConfig {
   /// Read the controller of an account. When set, the issuer stores the
@@ -47,6 +79,12 @@ export interface ContractAccountsConfig {
   ///  observed transfer, and the next claim is a first claim. Costs the
   ///  reader's reads on every request (with `erc6551Controller`: three for
   ///  a token bound account, one for an externally owned account).
+  ///
+  ///  Where the reader also names owners (`contractAccountController` does,
+  ///  for a Safe), they are stored as well, and an owner who is gone, or a
+  ///  threshold that was raised, ends the pass the same way. The card then
+  ///  says that its links were reset, since the token did not move. An owner
+  ///  who was added ends nothing.
   ///
   ///  A pass issued before the option was set has no stored controller. If
   ///  its account turns out to have one, nothing says who controlled it at
@@ -221,10 +259,83 @@ export interface Erc6551ControllerOptions {
 ///  It does NOT know other kinds of contract account (a multi-owner account
 ///  whose owners are swapped, a module that takes control): pass your own
 ///  `readController` for those, or use `rotateOnReclaim`.
-export function erc6551Controller(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions = {}): ControllerReader {
+export function erc6551Controller(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions = {}): (account: Address, at: { blockNumber?: bigint }) => Promise<Address | null> {
+  const walk = accountWalk(client, options, "erc6551Controller");
+  return async (account, at) => (await walk.up(account, at)).controller;
+}
+
+/// The most owners `contractAccountController` follows a list of. An account
+///  that lists more is rotated on every claim, as one it cannot ask.
+export const MAX_OWNERS_FOLLOWED = 32;
+
+/// `getOwners()` and `getThreshold()` of a Safe.
+export const safeOwnersAbi = [
+  { type: "function", name: "getOwners", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "address[]" }] },
+  { type: "function", name: "getThreshold", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "uint256" }] },
+] as const;
+
+/// A `readController` for token bound accounts AND Safes, and for a token
+///  bound account that a Safe controls.
+///
+///  As `erc6551Controller`, and then the account at the top is asked for its
+///  owners and its threshold. So a pass ends when the bound token is sold,
+///  when an owner leaves the Safe, and when the Safe asks for more signatures
+///  than it did; and the same people claiming again, on any number of phones,
+///  reset nothing. It needs no signature of theirs and follows an owner who
+///  was shown the card by another and never signed.
+///
+///  The pass is the account's, so one owner who leaves costs the others a
+///  claim: their cards are superseded with hers, and say so.
+///
+///  The people behind an owner that is itself a Safe or a token bound account
+///  change with no change of the list. So each claim by a Safe with such an
+///  owner rotates its pass.
+///
+///  The same for a list of more than 32 owners. An owner that is a contract
+///  account of another kind (a passkey signer, say) is taken for a person.
+///
+///  It does NOT see a module that was enabled on a Safe (a module is no
+///  owner, and those who were served can still claim), nor accounts of other
+///  kinds (a passkey wallet, a session key): for those the answer is null,
+///  and `rotateOnReclaim` is what there is.
+///
+///  Reads: two for an externally owned account, three for a Safe, four for a
+///  token bound account owned by a plain account. A claim by a Safe asks each
+///  of its owners as well, two reads for a plain one.
+export function contractAccountController(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions = {}): (account: Address, at: { blockNumber?: bigint; claim?: boolean }) => Promise<AccountControl> {
+  const walk = accountWalk(client, options, "contractAccountController");
+  return async (account, at) => {
+    const { controller, top } = await walk.up(account, at);
+    const owners = top && (await walk.ownersOf(top.account, top.chain, at));
+    // An owner that has owners itself, or is bound to a token, changes hands
+    // behind its address, which the list does not show. Such a Safe is
+    // followed by its list as far as that goes, and every claim of it rotates
+    // the pass as well, as for any account this reader cannot ask.
+    // Past a bound the list is not followed at all: a contract can list any
+    // number of addresses, and each one costs reads on a claim.
+    if (owners && owners.list.length > MAX_OWNERS_FOLLOWED) return { controller, followed: false };
+    if (owners && at.claim) {
+      const behind = await Promise.all(owners.list.map(async (o) => (await walk.ownersOf(o, top!.chain, at)) ?? walk.boundTo(o, top!.chain, at)));
+      if (behind.some((inner) => inner !== null)) return { controller, owners, followed: false };
+    }
+    return { controller, ...(owners ? { owners } : {}) };
+  };
+}
+
+interface AccountWalk {
+  /// The controller at the top, and the account the walk ended at (the
+  ///  controller, or the account itself when it is bound to nothing). No top
+  ///  where the token an account is bound to does not exist.
+  up(account: Address, at: { blockNumber?: bigint }): Promise<{ controller: Address | null; top: { account: Address; chain: number } | null }>;
+  ownersOf(account: Address, chain: number, at: { blockNumber?: bigint }): Promise<AccountOwners | null>;
+  /// The token `account` is bound to, or null.
+  boundTo(account: Address, chain: number, at: { blockNumber?: bigint }): Promise<object | null>;
+}
+
+function accountWalk(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions, name: string): AccountWalk {
   const home = options.chainId ?? client.chain?.id;
   if (typeof home !== "number") {
-    throw new Error("erc6551Controller needs the chain id the client reads: pass { chainId } or a client created with a chain");
+    throw new Error(`${name} needs the chain id the client reads: pass { chainId } or a client created with a chain`);
   }
   const maxDepth = options.maxDepth ?? 4;
   const tag = options.blockTag === undefined ? {} : { blockTag: options.blockTag };
@@ -293,30 +404,61 @@ export function erc6551Controller(client: ControllerClient & { chain?: { id?: nu
     return isAddressEqual(owner as Address, zeroAddress) ? null : getAddress(owner);
   }
 
-  return async (account, { blockNumber }) => {
+  /// One view call of a Safe: its value, or null when the account answered
+  ///  and the answer is not one a Safe gives. Throws when nobody answered.
+  async function ask(reader: ControllerClient, account: Address, functionName: "getOwners" | "getThreshold", at: object): Promise<unknown> {
+    try {
+      const answer = await read(reader, account, safeOwnersAbi, functionName, [], at);
+      if (answer.kind === "decoded") return answer.value;
+      if (answer.kind !== "data") return null;
+      try {
+        return decodeFunctionResult({ abi: safeOwnersAbi, functionName, data: answer.data });
+      } catch {
+        return null;
+      }
+    } catch (error) {
+      if (answeredNotBound(error)) return null;
+      throw error;
+    }
+  }
+  async function ownersOf(account: Address, onChain: number, { blockNumber }: { blockNumber?: bigint }): Promise<AccountOwners | null> {
+    const reader = onChain === home ? client : options.otherChains?.[onChain];
+    if (!reader) throw new Error(`${name} has no client for chain ${onChain}`);
+    const at = onChain === home && blockNumber !== undefined ? { blockNumber } : tag;
+    const list = await ask(reader, account, "getOwners", at);
+    if (!Array.isArray(list) || list.length === 0 || !list.every((o): o is Address => typeof o === "string" && o.length === 42)) return null;
+    const threshold = await ask(reader, account, "getThreshold", at);
+    if (typeof threshold !== "bigint" || threshold < 1n || threshold > BigInt(list.length)) return null;
+    return { list: list.map((o) => getAddress(o)), threshold: Number(threshold) };
+  }
+
+  const up: AccountWalk["up"] = async (account, { blockNumber }) => {
     let current = account;
     let currentChain = home;
     let controller: Address | null = null;
     for (let depth = 0; depth <= maxDepth; depth++) {
       const reader = currentChain === home ? client : options.otherChains?.[currentChain];
-      if (!reader) throw new Error(`erc6551Controller has no client for chain ${currentChain}`);
+      if (!reader) throw new Error(`${name} has no client for chain ${currentChain}`);
       // A named block belongs to the home chain only.
       const at = currentChain === home && blockNumber !== undefined ? { blockNumber } : tag;
       const bound = await boundToken(reader, current, at);
-      if (!bound) return controller;
+      if (!bound) return { controller, top: { account: current, chain: currentChain } };
       const parentReader = bound.chainId === home ? client : options.otherChains?.[bound.chainId];
       if (!parentReader) {
-        throw new Error(`account ${current} is bound to a token on chain ${bound.chainId}, and erc6551Controller has no client for it (otherChains)`);
+        throw new Error(`account ${current} is bound to a token on chain ${bound.chainId}, and ${name} has no client for it (otherChains)`);
       }
       const parentAt = bound.chainId === home && blockNumber !== undefined ? { blockNumber } : tag;
       const owner = await ownerOfBound(parentReader, bound.contract, bound.tokenId, parentAt);
-      if (owner === null) return null;
+      if (owner === null) return { controller: null, top: null };
       controller = owner;
       current = controller;
       currentChain = bound.chainId;
     }
     throw new Error(`account ${account} is nested more than ${maxDepth} token bound accounts deep`);
   };
+  const boundTo: AccountWalk["boundTo"] = (account, onChain, { blockNumber }) =>
+    boundToken(onChain === home ? client : options.otherChains![onChain]!, account, onChain === home && blockNumber !== undefined ? { blockNumber } : tag);
+  return { up, ownersOf, boundTo };
 }
 
 /// Whether a stored controller and a freshly read one are the same. A

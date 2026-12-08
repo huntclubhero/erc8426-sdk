@@ -16,6 +16,7 @@
     "test:viem-floor": "pnpm build && node tests/viem-floor/run.mjs"
   },
   "devDependencies": {
+    "@safe-global/safe-contracts": "1.4.1",
     "@testing-library/react": "^16.3.3",
     "@types/express": "^4.17.25",
     "@types/node": "^22.10.0",
@@ -31,5 +32,16 @@
     "typescript": "^5.7.2",
     "viem": "^2.37.0",
     "vitest": "^4.1.10"
+  },
+  "pnpm": {
+    "packageExtensions": {
+      "@safe-global/safe-contracts@1.4.1": {
+        "peerDependenciesMeta": {
+          "ethers": {
+            "optional": true
+          }
+        }
+      }
+    }
   }
 }

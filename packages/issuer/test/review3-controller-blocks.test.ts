@@ -120,7 +120,7 @@ describe("review 3: the controller reads taken at a named block, with only the u
     w.chain.head = 125n;
     w.reads.length = 0;
     const res = await w.h.post(link, {});
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(503);
     expect(w.reads).toEqual([undefined, 125n]);
     const after = await w.record();
     expect(after.serial).toBe(bobs.serial);
