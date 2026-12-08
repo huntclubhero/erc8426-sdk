@@ -74,8 +74,20 @@ export function hexToRgb(hex: string): string {
   return `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
 }
 
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/// What Wallet does with the anchor of an `attributedValue`, as seen on a
+///  phone (2026-12, tests in apple.test.ts): `&amp;` is NOT decoded, in the
+///  address or in the text, and `&lt;` in the text is. So `&` is written as it
+///  is. Escaped, a link with two query parameters arrived as `?a=1&amp;b=2`
+///  and lost every parameter after the first (0.1.0 to 0.7.0).
+///
+///  In the address, the characters that would end the attribute or the tag
+///  are percent-encoded, which is what they are in a URL anyway.
+function anchorHref(url: string): string {
+  return url.replace(/"/g, "%22").replace(/</g, "%3C").replace(/>/g, "%3E");
+}
+///  In the text, angle brackets are escaped so that a label is never markup.
+function anchorText(label: string): string {
+  return label.replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 interface AppleField {
@@ -96,14 +108,13 @@ function field(f: PassField): AppleField {
 
 /// A link on the pass back. The anchor in `attributedValue` is what makes it
 ///  tappable: Apple only auto-detects bare URLs in `value`, and a labelled
-///  link reads better than a raw capability URL. `&` must be escaped inside
-///  the href or the anchor is dropped.
+///  link reads better than a raw capability URL.
 function linkField(l: PassLink): AppleField {
   return {
     key: l.key,
     label: l.label,
     value: l.label,
-    attributedValue: `<a href="${escapeHtml(l.url)}">${escapeHtml(l.label)}</a>`,
+    attributedValue: `<a href="${anchorHref(l.url)}">${anchorText(l.label)}</a>`,
   };
 }
 

@@ -110,14 +110,33 @@ describe("pass.json mapping", () => {
     const card = json.storeCard;
     expect(card.primaryFields[0]).toEqual({ key: "bal", label: "BALANCE", value: "12", changeMessage: "Balance is now %@" });
     expect(card.headerFields[0]).toEqual({ key: "no", label: "NO.", value: 412 });
-    // Links lead the back and are anchors, with & escaped inside the href.
+    // Links lead the back and are anchors. `&` is written as it is: Wallet
+    // does not decode `&amp;`, so escaped, every parameter after the first
+    // was lost (seen on a phone, 2026-12).
     expect(card.backFields[0]).toEqual({
       key: "act",
       label: "Do the thing",
       value: "Do the thing",
-      attributedValue: '<a href="https://issuer.example/a?x=1&amp;y=2">Do the thing</a>',
+      attributedValue: '<a href="https://issuer.example/a?x=1&y=2">Do the thing</a>',
     });
     expect(card.backFields[1]).toEqual({ key: "about", label: "About", value: "An example." });
+  });
+
+  it("a link's address and text cannot end the anchor, and `&` in a label stays `&`", () => {
+    const json = toPassJson(
+      {
+        serial: "s",
+        organizationName: "O",
+        description: "D",
+        title: "T",
+        links: [{ key: "k", label: 'Fish & chips <b> "now"', url: 'https://issuer.example/a?q="x"&r=<y>&s=1' }],
+      },
+      { passTypeIdentifier: "pass.example", teamIdentifier: "TEAM" },
+    ) as Record<string, { backFields: Array<{ attributedValue?: string }> }>;
+    const kind = Object.keys(json).find((k) => json[k]?.backFields)!;
+    expect(json[kind]!.backFields[0]!.attributedValue).toBe('<a href="https://issuer.example/a?q=%22x%22&r=%3Cy%3E&s=1">Fish & chips &lt;b&gt; "now"</a>');
+    // What the phone opens is the address that was given.
+    expect(new URL("https://issuer.example/a?q=%22x%22&r=%3Cy%3E&s=1").searchParams.get("s")).toBe("1");
   });
 
   it("maps expiry, voided, relevance and locations", () => {
