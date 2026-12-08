@@ -19,6 +19,7 @@ import { assetId, erc721Abi, walletPassAbi, type PassContent } from "@erc8426/co
 import {
   IssuerError,
   ActionError,
+  contractAccountController,
   createIssuer,
   kvRateLimiter,
   kvStores,
@@ -279,6 +280,11 @@ async function createRuntime(config: ServerConfig): Promise<Runtime> {
     contract: config.contract,
     mode: "gated",
     publicClient,
+    // Holders that are contract accounts: who controls a token bound account,
+    // and the owners of a Safe, are read at each claim and before a link or a
+    // download is answered. Somebody who left no longer holds working links
+    // (docs/security.md, "Contract accounts whose controller changes").
+    contractAccounts: { readController: contractAccountController(publicClient) },
     // Links are derived from this secret (0.3.0): set ISSUER_LINK_SECRET
     // (32+ bytes, the same on every instance) before deploying as production.
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),

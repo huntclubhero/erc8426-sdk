@@ -1,6 +1,6 @@
 import { parseAbi, type Address } from "viem";
 import { assetId, type PassContent } from "@erc8426/core";
-import { createIssuer, kvRateLimiter, kvStores, passKeyFor, watchTransfers1155, type HoldingsSummary, type Issuer, type IssuerProvider } from "@erc8426/issuer";
+import { contractAccountController, createIssuer, kvRateLimiter, kvStores, passKeyFor, watchTransfers1155, type HoldingsSummary, type Issuer, type IssuerProvider } from "@erc8426/issuer";
 import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type AppleFormatProvider } from "@erc8426/apple";
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
@@ -194,6 +194,11 @@ async function createMemberRuntime(rt: Runtime, member: EditionEnv): Promise<Mem
     mode: "gated",
     lostEntitlement: "dark",
     publicClient,
+    // Holders that are contract accounts: who controls a token bound account,
+    // and the owners of a Safe, are read at each claim and before a link or a
+    // download is answered. Somebody who left no longer holds working links
+    // (docs/security.md, "Contract accounts whose controller changes").
+    contractAccounts: { readController: contractAccountController(publicClient) },
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
     ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: member.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {

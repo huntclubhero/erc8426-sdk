@@ -1,6 +1,6 @@
 import { decodeEventLog, parseAbi, type Address, type Hex } from "viem";
 import { proofHeaders, type PassContent } from "@erc8426/core";
-import { createIssuer, kvRateLimiter, kvStores, rental4907, type Issuer, type IssuerProvider } from "@erc8426/issuer";
+import { contractAccountController, createIssuer, kvRateLimiter, kvStores, rental4907, type Issuer, type IssuerProvider } from "@erc8426/issuer";
 import { appleFormatProvider, createApnsClient, MemoryApplePassStore, type AppleFormatProvider } from "@erc8426/apple";
 import { googleFormatProvider, googleWalletClient } from "@erc8426/google";
 
@@ -205,6 +205,11 @@ async function createRentalRuntime(rt: Runtime, rental: RentalEnv): Promise<Rent
     contract: rental.contract,
     mode: "gated",
     publicClient,
+    // Holders that are contract accounts: who controls a token bound account,
+    // and the owners of a Safe, are read at each claim and before a link or a
+    // download is answered. Somebody who left no longer holds working links
+    // (docs/security.md, "Contract accounts whose controller changes").
+    contractAccounts: { readController: contractAccountController(publicClient) },
     // The documented entitlement: an active ERC-4907 rental is exclusive of
     // the owner, for every action, acquire included.
     entitlement: rental4907(),

@@ -1,5 +1,9 @@
 # Changelog
 
+## Example app (no package release): the four issuers follow contract accounts
+
+`examples/next-app` sets `contractAccounts: { readController: contractAccountController(publicClient) }` on the pet, edition, member and rental issuers, so the hosted example does what 0.8.0 recommends. For a plain wallet that is two more reads of the node per tap. As with every issuer that sets the option, an account with no code yet has to be deployed before it can claim. The pass of a Safe that was claimed before is reset once, at its next claim.
+
 ## 0.8.0 (issuer), 0.7.1 (apple): a pass record is written only over the one it was read from, a reader for Safes, and Apple links with more than one query parameter
 
 `@erc8426/issuer` goes to 0.8.0 and `@erc8426/apple` to 0.7.1; the other packages stay at 0.7.0 and contracts at 0.6.0.

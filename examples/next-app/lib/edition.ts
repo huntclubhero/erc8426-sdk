@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { assetId, walletPassAbi, type PassContent } from "@erc8426/core";
 import {
   ActionError,
+  contractAccountController,
   createIssuer,
   newAttempt,
   kvRateLimiter,
@@ -420,6 +421,11 @@ async function createEditionRuntime(rt: Runtime, edition: EditionEnv): Promise<E
     standard: "erc1155",
     mode: "gated",
     publicClient,
+    // Holders that are contract accounts: who controls a token bound account,
+    // and the owners of a Safe, are read at each claim and before a link or a
+    // download is answered. Somebody who left no longer holds working links
+    // (docs/security.md, "Contract accounts whose controller changes").
+    contractAccounts: { readController: contractAccountController(publicClient) },
     ...(process.env.ISSUER_LINK_SECRET ? { linkSecret: process.env.ISSUER_LINK_SECRET } : {}),
     ...(redis ? { stores: kvStores(storeKv(redis), { chainId: config.chainId, contract: edition.contract, prefix: `${prefix}issuer:` }) } : {}),
     rateLimit: {
