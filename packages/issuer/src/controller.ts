@@ -37,8 +37,10 @@ import { executionReverted, findCause, staticCallNoLookup, type CallClient } fro
 ///  stale answer then retires the current controller's pass.
 ///  A reader that also knows who the owners of the account are (or of the
 ///  contract at the top that controls it) answers an `AccountControl`.
-///  `claim` is set where the answer is stored with the pass, so a reader that
-///  has more to ask once than it wants to ask on every tap can ask it there.
+///  `claim` is set on the read a proven claim is admitted under, so a reader
+///  that has more to ask once than it wants to ask on every tap can ask it
+///  there. It is not set where another request finds a new owner and the
+///  list is stored again.
 export type ControllerReader = (account: Address, at: { blockNumber?: bigint; claim?: boolean }) => Promise<Address | null | AccountControl>;
 
 /// Who controls an account, where that is more than one address.
@@ -294,8 +296,10 @@ export const safeOwnersAbi = [
 ///  The same for a list of more than 32 owners. An owner that is a contract
 ///  account of another kind (a passkey signer, say) is taken for a person.
 ///
-///  It does NOT see a module that was enabled on a Safe (a module is no
-///  owner, and those who were served can still claim), nor accounts of other
+///  It does NOT see what can make a Safe sign and is not in its list of
+///  owners: a module that was enabled (it can have the Safe approve a claim
+///  on chain and be disabled again), or a fallback handler that was replaced
+///  and put back. Nor accounts of other
 ///  kinds (a passkey wallet, a session key): for those the answer is null,
 ///  and `rotateOnReclaim` is what there is.
 ///

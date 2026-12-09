@@ -131,7 +131,7 @@ Off unless configured. With no `cors` the issuer sends no `Access-Control` heade
 | Transfer window (a sold token keeps acting) | Check (2): a fresh entitlement read on every action, manifest, link and download. Nothing is cached. |
 | Forwarding (a leaked pass or URL, unchanged owner) | Check (1): a signature over a verifier-issued challenge on the signed path. On the capability path this is the disclosed residual, bounded by the documented `bound` and remedied by `POST /:tokenId/rotate`. |
 | Replay | Single-use nonce, spent atomically before any other check (`getDel` on shared stores). |
-| Stale proof | `Expiration Time` checked against the verifier's clock, capped at the expiry the verifier issued. `Not Before` honoured. |
+| Stale proof | `Expiration Time` checked against the verifier's clock, capped at the expiry the verifier issued. `Not Before` honoured. An `Issued At` in the past is accepted (one well ahead of the verifier's clock is not): the nonce and the expiry stored with it bound a proof, not that date. |
 | Cross-verifier reuse | SIWE `domain` must equal `config.domain`. |
 | Proof for another action or token | Exact binding: chain id, CAIP-19 token and action URN compared with the verifier's own config and with what the nonce was issued for, never with request values. |
 | Acquire proof used as an action, or vice versa | `acquire` and `rotate` are reserved; the action route refuses them and the manifest refuses anything but `acquire`. |
