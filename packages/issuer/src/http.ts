@@ -355,7 +355,11 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
       }
       if (owner === null) return error("unknown_capability", { message: "token does not exist" });
       const record = await x.recordIssuance(tokenId, owner, block);
-      return json(200, await x.buildManifest(record, owner));
+      const built = await x.buildManifest(record, owner);
+      // As below: a manifest built for a pass that was replaced meanwhile
+      // (the token was sold and the log arrived) would hand out dead links.
+      if ((await x.settled(record)) === "replaced") return error("read_failed");
+      return json(200, built);
     }
 
     // Gated configuration.
@@ -380,10 +384,12 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     const built = await x.buildManifest(record, record.lastIssuedTo ?? result.account);
     // A manifest built for a pass that was replaced meanwhile would hand out
     // dead links. That says nothing about the claimer, who tries again; one
-    // who lost the token is refused by that claim's own read.
-    const now = await x.settled(record);
-    if (now === "replaced") return error("read_failed");
-    if (now === "dark") return error("not_owner");
+    // who lost the token is refused by that claim's own read. The same for a
+    // pass that another request took dark meanwhile (a node behind this
+    // claim's head read the account as not holding): this claim was admitted
+    // at the head, so it is no refusal of the claimer, and the next try
+    // brings the pass back.
+    if ((await x.settled(record)) !== "live") return error("read_failed");
     return json(200, built);
   }
 

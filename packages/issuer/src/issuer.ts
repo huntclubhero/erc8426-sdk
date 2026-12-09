@@ -2506,6 +2506,44 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     return JSON.stringify(record.owners) !== before;
   }
 
+  // A request other than a claim found an owner who was not there when the
+  // pass was last served. They could claim it now, and may be shown it, so
+  // they count from here on: the list that is there now is stored, with the
+  // threshold it was found with. It is read again at a named head together
+  // with the entitlement, since it dates the pass as a claim does. A lower
+  // threshold alone brings nobody new and is not stored, also where the
+  // read at the head no longer has the owner the request's read found. A
+  // reader that names no head (a `blockTag` of "safe" or "finalized") has
+  // no block to read at: the list is then stored as a claim stores it
+  // there, undated. Where the read or the write fails nothing is taken from
+  // anybody: the next request that finds them tries again.
+  async function meetOwners(record: PassRecord, fresh: AccountControl): Promise<void> {
+    const account = record.lastIssuedTo;
+    if (!fresh.owners || account === null || record.dark || !bringsAnOwner(record, fresh)) return;
+    try {
+      await lookAgain(async () => {
+        const at = await entitledAtHead(record.tokenId, account);
+        if (at ? !at.entitled : !(await internals.entitled(record.tokenId, account, ACQUIRE_ACTION)).entitled) return;
+        const control = await controlOf(account, at?.block);
+        const current = await stores.passes.get(passRecordKey(record));
+        if (!current || current.dark || current.lastIssuedTo === null || current.serial !== record.serial || !isAddressEqual(current.lastIssuedTo, account)) return;
+        if (controlChange(current, control) || !bringsAnOwner(current, control)) return;
+        await storeOwners(current, control, at?.block);
+      });
+    } catch (error) {
+      onError(error, { operation: "owners:met", tokenId: record.tokenId });
+    }
+  }
+
+  // Whether `fresh` lists an owner who is not among those stored with the
+  // pass. False where none are stored: that pass's next claim stores them.
+  function bringsAnOwner(record: PassRecord, fresh: AccountControl): boolean {
+    const stored = ownersOf(record);
+    if (!stored || !fresh.owners) return false;
+    const known = new Set(stored.list.map((o) => o.toLowerCase()));
+    return fresh.owners.list.some((o) => !known.has(o.toLowerCase()));
+  }
+
   // `control`, and the block it is good at, for a claim of a pass that is
   // already issued to `account`. An account with owners is served the links
   // of a pass only in a state of the chain no older than the one that pass is
@@ -2698,8 +2736,11 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         let changed: boolean;
         let did: "retired" | null = null;
         try {
-          changed = controlChange(record, await controlOf(account)) !== null;
+          const fresh = await controlOf(account);
+          changed = controlChange(record, fresh) !== null;
           if (changed && (await loseControlIfVerified(record)) === "retired") did = "retired";
+          // An owner who came since the last claim counts from here on.
+          if (!changed) await meetOwners(record, fresh);
         } catch (error) {
           onError(error, { operation: "holdings:read", tokenId: id });
           failed.push(account);
@@ -2818,8 +2859,11 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       let changed: boolean;
       let did: "retired" | null = null;
       try {
-        changed = controlChange(record, await controlOf(holder)) !== null;
+        const fresh = await controlOf(holder);
+        changed = controlChange(record, fresh) !== null;
         if (changed && (await loseControlIfVerified(record)) === "retired") did = "retired";
+        // An owner who came since the last claim counts from here on.
+        if (!changed) await meetOwners(record, fresh);
       } catch (error) {
         onError(error, { operation: "update:read", tokenId: id });
         return "failed";
@@ -2879,10 +2923,15 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       return "lost";
     }
     // As in refreshToken: holding, but under another controller.
-    if (readController && controlChange(mine, await controlOf(account))) {
-      if ((await loseControlIfVerified(mine)) !== "retired") return "updated";
-      if (turn === "later") disarm(mine);
-      return "lost";
+    if (readController) {
+      const fresh = await controlOf(account);
+      if (controlChange(mine, fresh)) {
+        if ((await loseControlIfVerified(mine)) !== "retired") return "updated";
+        if (turn === "later") disarm(mine);
+        return "lost";
+      }
+      // An owner who came since the last claim counts from here on.
+      await meetOwners(mine, fresh);
     }
     if (mine.dark) await reviveIfHeld(mine);
     else {
@@ -3211,6 +3260,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       if (!readController || account === null) return { changed: false, key: "-" };
       const fresh = await controlOf(account);
       const change = controlChange(record, fresh);
+      if (!change) await meetOwners(record, fresh);
       return { changed: change !== null, key: `${fresh.controller?.toLowerCase() ?? "none"}${change === "owners" ? ":owners" : ""}` };
     },
     async relayerAuthority(tokenId, holder) {

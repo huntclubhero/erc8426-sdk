@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.1 (issuer): an owner who joined a Safe after the last claim is followed too, and what a second review of 0.8.0 found
+
+`@erc8426/issuer` goes to 0.8.1; nothing else changes. It matters only with `contractAccounts: { readController: contractAccountController(...) }`, or a reader of your own that answers owners.
+
+Reported on the Ethereum Magicians thread (post 55) from reading the code, then reproduced on Safe 1.4.1 before anything was changed. In 0.8.0 the owners were stored at a claim and nowhere else. Somebody who was added after the last claim could open the links (the pass is the account's), and when they were removed again the list that was stored had never held them, so nothing ended: their link went on working, and the next claim served the same links.
+
+- A tap, a download, a pass update and a holdings check that find an owner who is not in the stored list now store the list as it is, with its threshold. They are read again at a named head together with the entitlement, as a claim is. From there on that owner leaving ends the pass, and so does a threshold raised above the one they arrived under.
+- A lower threshold with no new owner is not stored: it lets nobody new claim.
+- With a chain reader that names no head (a `blockTag` of `safe` or `finalized`) the list is stored undated, as a claim stores it there.
+- Where that read or write throws, the request is answered as before and nothing is taken from anybody. It is reported to `onError` as `owners:met` and the next request tries again. Where the head is behind the pass, or the account is not entitled there, nothing is stored and nothing is reported.
+- Cost: nothing for a request that finds no new owner. One that does reads the head, the entitlement, the owners and the record once more and writes the record once; where another request wrote the record meanwhile it does so again, and a pass update or holdings check that was under way starts over.
+
+**Found by a second review of 0.8.0, each reproduced by a test first.**
+
+- ERC-1155 with passes that go dark: a holder whose claim was admitted at the head was refused 403 `not_owner` when a request answered by a node one block behind took the pass dark in the middle of that claim. It is now 503 `read_failed`, and the next try brings the pass back. (Also in 0.7.0.)
+- Public configuration: a manifest built for a pass that was replaced meanwhile was handed out with dead links. It is now 503 `read_failed`, as in the gated configuration.
+
+**Corrections to what 0.8.0 said.**
+
+- "A tap or a download answered from a state older than the pass is now 503" holds where that older state shows other control of the account. A node that is behind the transfer that brought the token to the account still answers 403 `not_owner`, as before. The pass is not taken either way.
+- "An owner who is added ends nothing" holds up to 32 owners. The owner whose arrival takes a list past 32 ends the pass once, because a longer list is not followed.
+- The fix for two requests at the same moment needs every instance on 0.8.0 or later. While a 0.7.0 instance still writes to the same store, its late write can undo what a newer instance just served.
+- `kvStores` on a client that parses JSON on read (Upstash by default, Vercel KV): a row that something other than the issuer wrote, in other bytes (pretty printed, or by another language's serializer), is not protected at the first write the issuer makes over it. Two such writes at the same moment can both be told "written". Rows the issuer wrote are not affected. If you load rows from a script, write them with `JSON.stringify`.
+
+Not found, and now said so in `docs/security.md` ("What it does not see"): a module or a replaced fallback handler that made the Safe sign a claim and was taken away again; somebody who was an owner only between two requests; and, between two claims, a change behind an owner that is itself a Safe.
+
 ## Example app (no package release): the four issuers follow contract accounts
 
 `examples/next-app` sets `contractAccounts: { readController: contractAccountController(publicClient) }` on the pet, edition, member and rental issuers, so the hosted example does what 0.8.0 recommends. For a plain wallet that is two more reads of the node per tap. As with every issuer that sets the option, an account with no code yet has to be deployed before it can claim. The pass of a Safe that was claimed before is reset once, at its next claim.

@@ -687,7 +687,10 @@ export function kvStores(kv: KeyValueStore, options: KvStoresOptions): IssuerSto
                   // A client that parses JSON on read does not say how the row
                   // is written. One that something else wrote (a script, pretty
                   // printed) holds the same record in other bytes and would be
-                  // refused for ever: it is written once the way `put` does.
+                  // refused for ever: it is written once the way `put` does. That one
+                  // write is not atomic: two writers over such a row at the same
+                  // moment can both be told it was written (see the changelog of
+                  // 0.8.1). Rows this file wrote never come here.
                   const still: unknown = await kv.get(key);
                   if (holds(still, next)) done = true;
                   else {
