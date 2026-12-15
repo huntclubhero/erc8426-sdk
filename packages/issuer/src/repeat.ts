@@ -159,6 +159,18 @@ export class RepeatCoalescer {
     private readonly windowSeconds: number,
   ) {}
 
+  /// Keep an outcome under a key for the window, outside `run`: the answer
+  ///  of the request that retired its own link, which a repeat can no longer
+  ///  reach through the link (see `followLink`).
+  async keep(key: string, outcome: RecordedOutcome): Promise<void> {
+    await this.store.put(key, outcome, this.windowSeconds);
+  }
+
+  /// What `keep` stored under a key, while the window lasts.
+  recall(key: string): Promise<RecordedOutcome | null> {
+    return this.store.get(key);
+  }
+
   async run(key: string, execute: () => Promise<Response>, recordIf?: (outcome: RecordedOutcome) => boolean): Promise<{ response: Response; repeated: boolean }> {
     const pending = this.inflight.get(key);
     if (pending) return { response: fromOutcome(await pending), repeated: true };

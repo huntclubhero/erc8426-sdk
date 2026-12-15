@@ -88,13 +88,19 @@ export interface ContractAccountsConfig {
   ///  says that its links were reset, since the token did not move. An owner
   ///  who was added ends nothing.
   ///
-  ///  A pass issued before the option was set has no stored controller. If
-  ///  its account turns out to have one, nothing says who controlled it at
-  ///  issuance, so it is treated the same way: refused on its next use and
-  ///  retired, once. (A pass that also has no block a read was taken at,
-  ///  issued by a version before 0.5.3 or through a reader that named no
-  ///  block, is refused on every use and not retired, like every loss of
-  ///  such a pass; its holder's next claim replaces it.)
+  ///  A pass issued before the option was set holds no read of control, and
+  ///  nothing is compared with nothing: its links and its file go on
+  ///  working, and no pass update or holdings check takes it. Its account's
+  ///  next claim is where the read begins to be held; where the account
+  ///  turns out to have a controller, that claim is served as a first claim,
+  ///  once, since nothing says who controlled it when its URLs were issued.
+  ///  (Through 0.8.1 such a pass was refused on its next use and retired.)
+  ///
+  ///  A read that cannot be placed after the one held retires nothing: the
+  ///  reader names no head (`blockTag` "safe" or "finalized", a ChainReader
+  ///  with no `blockNumber`), or the pass holds no block. A link or a
+  ///  download that finds a change there is refused `control_changed` on
+  ///  every use, and the account's next claim acts on it.
   readController?: ControllerReader;
   /// Gated configuration only. When true, a verified acquire proof from a
   ///  contract account the pass is ALREADY issued to rotates that pass: new
@@ -222,8 +228,18 @@ export interface Erc6551ControllerOptions {
   ///  read throws (the pass's requests answer 503 until one is configured):
   ///  an account whose controller cannot be read is not waved through.
   otherChains?: Record<number, ControllerClient>;
-  /// How many accounts deep to follow (an account bound to a token that is
-  ///  itself held by a token bound account). Default 4. Deeper throws.
+  /// How many token bound accounts to follow, counted from the account
+  ///  itself (an account bound to a token that is itself held by a token
+  ///  bound account, and so on up). Default 4. In a longer row the reader
+  ///  stops there: it answers the holder of the last token it followed as
+  ///  the controller, with `followed: false`, since it did not ask what
+  ///  controls that one. The account is served; a change of control up to
+  ///  the bound is found on every request, and one above it is not, so each
+  ///  claim by the account after its first is a first claim and resets its
+  ///  pass. (Through 0.8.1 the read threw there, and every request for such
+  ///  an account answered 503.) Changing this value can change the controller
+  ///  that is held for an account nested deeper than the smaller of the two
+  ///  values: such a pass is then reset once.
   maxDepth?: number;
   /// The block tag for reads that are not at a named block. Default
   ///  "latest". Set it to the issuer's own `blockTag` when that is "safe" or
@@ -245,10 +261,31 @@ export interface Erc6551ControllerOptions {
 ///  controls the account: null as well, which differs from whoever was
 ///  stored and so retires the pass.
 ///
-///  Three reads for a token bound account owned by a plain account
-///  (`token()` on the account, `ownerOf` on the bound token, and `token()`
-///  on that owner to learn it is not itself such an account), one for an
-///  externally owned account.
+///  The holder at the top is read in turn where it lists its owners (the
+///  token the account is bound to sits in a Safe). The standard: "Where the
+///  holder of that token is itself a token-bound account or an account that
+///  lists its owners, the Pass Issuer SHOULD read who controls that holder
+///  in turn, to a depth it bounds." The answer then carries the owners and
+///  their threshold beside the holder's address (an `AccountControl`), so an
+///  owner who leaves that Safe, or a threshold that is raised, ends the pass,
+///  as with `contractAccountController`. Through 0.8.1 only the address was
+///  answered, and it does not change when an owner leaves. Where the holder
+///  is not read, the answer says so (`followed: false`) and every claim by
+///  the account after its first is a first claim: a list of more than
+///  `MAX_OWNERS_FOLLOWED` owners, and, found at a claim, an owner that is
+///  itself a Safe or a token bound account.
+///
+///  It still follows token bound accounts only. An account that is bound to
+///  nothing is not asked for owners, also where it is a Safe that holds the
+///  token directly: its controller reads null, and it gets the blunt
+///  treatment (`rotateOnReclaim`). `contractAccountController` follows those.
+///
+///  Four reads for a token bound account owned by a plain account
+///  (`token()` on the account, `ownerOf` on the bound token, `token()` on
+///  that owner to learn it is not itself such an account, and `getOwners()`
+///  on it to learn it lists none), five where that owner is a Safe, one for
+///  an externally owned account. A claim asks each owner of such a Safe as
+///  well, two reads for a plain one.
 ///
 ///  Reads on ANOTHER chain (`otherChains`) are never at a named block: a
 ///  block of the home chain names nothing there. The issuer's test that a
@@ -261,9 +298,29 @@ export interface Erc6551ControllerOptions {
 ///  It does NOT know other kinds of contract account (a multi-owner account
 ///  whose owners are swapped, a module that takes control): pass your own
 ///  `readController` for those, or use `rotateOnReclaim`.
-export function erc6551Controller(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions = {}): (account: Address, at: { blockNumber?: bigint }) => Promise<Address | null> {
+export function erc6551Controller(
+  client: ControllerClient & { chain?: { id?: number } | undefined },
+  options: Erc6551ControllerOptions = {},
+): (account: Address, at: { blockNumber?: bigint; claim?: boolean }) => Promise<Address | null | AccountControl> {
   const walk = accountWalk(client, options, "erc6551Controller");
-  return async (account, at) => (await walk.up(account, at)).controller;
+  return async (account, at) => {
+    const { controller, top, bounded } = await walk.up(account, at);
+    // A row longer than `maxDepth`: not read past the bound (see `maxDepth`).
+    if (bounded) return { controller, followed: false };
+    // Bound to nothing, or to a token that no longer exists: as before.
+    if (controller === null || top === null) return controller;
+    // The holder of the bound token, read in turn.
+    const owners = await walk.ownersOf(top.account, top.chain, at);
+    // A plain account is answered by its address, as it always was.
+    if (!owners) return controller;
+    // Not read: see `contractAccountController`, which has the same bounds.
+    if (owners.list.length > MAX_OWNERS_FOLLOWED) return { controller, followed: false };
+    if (at.claim) {
+      const behind = await Promise.all(owners.list.map(async (o) => (await walk.ownersOf(o, top.chain, at)) ?? walk.boundTo(o, top.chain, at)));
+      if (behind.some((inner) => inner !== null)) return { controller, owners, followed: false };
+    }
+    return { controller, owners };
+  };
 }
 
 /// The most owners `contractAccountController` follows a list of. An account
@@ -309,7 +366,9 @@ export const safeOwnersAbi = [
 export function contractAccountController(client: ControllerClient & { chain?: { id?: number } | undefined }, options: Erc6551ControllerOptions = {}): (account: Address, at: { blockNumber?: bigint; claim?: boolean }) => Promise<AccountControl> {
   const walk = accountWalk(client, options, "contractAccountController");
   return async (account, at) => {
-    const { controller, top } = await walk.up(account, at);
+    const { controller, top, bounded } = await walk.up(account, at);
+    // A row longer than `maxDepth`: not read past the bound (see `maxDepth`).
+    if (bounded) return { controller, followed: false };
     const owners = top && (await walk.ownersOf(top.account, top.chain, at));
     // An owner that has owners itself, or is bound to a token, changes hands
     // behind its address, which the list does not show. Such a Safe is
@@ -330,7 +389,9 @@ interface AccountWalk {
   /// The controller at the top, and the account the walk ended at (the
   ///  controller, or the account itself when it is bound to nothing). No top
   ///  where the token an account is bound to does not exist.
-  up(account: Address, at: { blockNumber?: bigint }): Promise<{ controller: Address | null; top: { account: Address; chain: number } | null }>;
+  ///  `bounded`: the walk stopped at `maxDepth` with the controller it had
+  ///  reached, and did not ask what controls that one.
+  up(account: Address, at: { blockNumber?: bigint }): Promise<{ controller: Address | null; top: { account: Address; chain: number } | null; bounded?: true }>;
   ownersOf(account: Address, chain: number, at: { blockNumber?: bigint }): Promise<AccountOwners | null>;
   /// The token `account` is bound to, or null.
   boundTo(account: Address, chain: number, at: { blockNumber?: bigint }): Promise<object | null>;
@@ -342,6 +403,11 @@ function accountWalk(client: ControllerClient & { chain?: { id?: number } | unde
     throw new Error(`${name} needs the chain id the client reads: pass { chainId } or a client created with a chain`);
   }
   const maxDepth = options.maxDepth ?? 4;
+  // A bound that is not a count would follow nothing and answer every
+  // account as one it did not read: refused here, where it is set.
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 0) {
+    throw new Error(`${name}: maxDepth must be a whole number, 0 or more (got ${String(options.maxDepth)})`);
+  }
   const tag = options.blockTag === undefined ? {} : { blockTag: options.blockTag };
 
   // Every contract read here is of an address the issuer did not choose
@@ -458,7 +524,11 @@ function accountWalk(client: ControllerClient & { chain?: { id?: number } | unde
       current = controller;
       currentChain = bound.chainId;
     }
-    throw new Error(`account ${account} is nested more than ${maxDepth} token bound accounts deep`);
+    // The bound: `controller` holds the token of the last account followed,
+    // and whether it is itself a token bound account was not asked. The
+    // standard has the issuer read "to a depth it bounds", and where it does
+    // not read on, "the point on a controller that is not read applies".
+    return { controller, top: null, bounded: true };
   };
   const boundTo: AccountWalk["boundTo"] = (account, onChain, { blockNumber }) =>
     boundToken(onChain === home ? client : options.otherChains![onChain]!, account, onChain === home && blockNumber !== undefined ? { blockNumber } : tag);

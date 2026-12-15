@@ -193,6 +193,14 @@ async function shared(standard: Standard, holder: Address, options: Partial<Crea
     acted,
     instance,
     record: async () => (await base.passes.get(key()))!,
+    /// As a version before 0.9.0 retired a pass: no block kept. With the
+    ///  block kept, the previous controller's claim through a node behind is
+    ///  refused before it writes (older-reads-kept.test.ts), and the write
+    ///  that these tests race is never reached.
+    async asBefore090() {
+      const { lost: _kept, ...record } = (await base.passes.get(key()))!;
+      await base.passes.put(record);
+    },
     link: async (i: Instance) => (await i.issuer.capabilityLinksFor(id, holder)).stamp!,
   };
 }
@@ -218,8 +226,9 @@ describe.each(["erc721", "erc1155"] as const)("previous controller on a lagging 
     expect(first.status).toBe(200);
     late.node.behind = await head();
     await account.sell(alice!, bob!.address);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
     expect((await w.record()).lastIssuedTo).toBe(null);
+    await w.asBefore090();
     return { alice: alice!, bob: bob!, account, w, now, late };
   }
 
@@ -275,7 +284,7 @@ describe("previous controller on a lagging node, accounts that are followed in o
     expect(first.status).toBe(200);
     late.node.behind = await head();
     await code.sell(alice!, dave!.address);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
     const carols = await now.claim(carol!.address, (message) => carol!.account.signMessage({ message }));
     expect(carols.status).toBe(200);
     expect(await now.get(carols.download!)).toBe(200);
@@ -294,7 +303,8 @@ describe("previous controller on a lagging node, accounts that are followed in o
     const first = await now.claim(safe.address, safe.by(alice!));
     late.node.behind = await head();
     await safe.remove(alice!);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
+    await w.asBefore090();
     let bobs: Served | undefined;
     const keep = late.stores.passes.claimed;
     late.stores.passes.claimed = async (record) => {
@@ -406,7 +416,7 @@ describe("served and not followed", () => {
     const self = createWalletClient({ account: safe.address, chain: chain.publicClient.chain!, transport: http(chain.rpcUrl) });
     await chain.publicClient.waitForTransactionReceipt({ hash: await self.writeContract({ address: bound.parent.address, abi: bound.parent.abi, functionName: "transferFrom", args: [safe.address, bob!.address, 1n] }) });
     expect(await verifier.verify({ address: bound.address, ...proof! })).toBe(false); // The account says so when asked.
-    expect(await now.get(a.download!)).toBe(403);
+    expect(await now.get(a.download!)).toBe(409);
   }, 60_000);
 });
 
@@ -431,7 +441,7 @@ describe("the previous controller's tap against the new controller's claim", () 
         if (!bobs) bobs = await two.claim(account.address, account.by(bob!));
         await put(r);
       };
-      expect(await one.get(old.download!)).toBe(403);
+      expect(await one.get(old.download!)).toBe(409);
       expect(bobs!.status).toBe(200);
       expect(await two.get(bobs!.download!), standard).toBe(200);
     }
@@ -450,7 +460,7 @@ describe("CONTROLS (must pass)", () => {
     const first = await now.claim(account.address, account.by(alice!));
     late.node.behind = await head();
     await account.sell(alice!, bob!.address);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
     const bobs = await now.claim(account.address, account.by(bob!));
     expect((await late.claim(account.address, account.by(alice!))).status).toBe(503);
     expect(await late.get(bobs.download!)).toBe(503);
@@ -467,7 +477,8 @@ describe("CONTROLS (must pass)", () => {
     const first = await now.claim(account.address, account.by(alice!));
     late.node.behind = await head();
     await account.sell(alice!, bob!.address);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
+    await w.asBefore090();
     let bobs: Served | undefined;
     const keep = late.stores.passes.claimed;
     late.stores.passes.claimed = async (record) => {
@@ -504,7 +515,8 @@ describe("more of the same", () => {
     const first = await now.claim(account.address, account.by(alice!));
     late.node.behind = await head();
     await account.sell(alice!, bob!.address);
-    expect(await now.get(first.download!)).toBe(403);
+    expect(await now.get(first.download!)).toBe(409);
+    await w.asBefore090();
     let phone1: Served | undefined;
     const written = gate();
     const keep = late.stores.passes.claimed;
@@ -535,7 +547,8 @@ it("D2r: D2 with erc6551Controller (red on 0.7.0)", async () => {
   const first = await now.claim(account.address, account.by(alice!));
   behind = late.node.behind = await head();
   await account.sell(alice!, bob!.address);
-  expect(await now.get(first.download!)).toBe(403);
+  expect(await now.get(first.download!)).toBe(409);
+  await w.asBefore090();
   let bobs: Served | undefined;
   const put = late.stores.passes.put;
   late.stores.passes.put = async (record) => {

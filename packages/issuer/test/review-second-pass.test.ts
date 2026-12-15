@@ -101,7 +101,7 @@ describe("second pass: a lagging node and the ERC-721 claim paths", () => {
     const serial = (await rec(h))!.serial;
     // A node at 151, inside the gap, answers a download.
     h.chain.lagHead = 151n;
-    expect((await h.get(new URL(again.body.formats.apple).pathname)).status).toBe(403);
+    expect((await h.get(new URL(again.body.formats.apple).pathname)).status).toBe(503);
     h.chain.lagHead = null;
     expect((await rec(h))!.serial).toBe(serial);
     expect((await rec(h))!.lastIssuedTo).toBe(guest.address);
@@ -145,7 +145,7 @@ describe("second pass: a lagging node and the ERC-721 claim paths", () => {
     expect((await rec(h))!.issuedAtBlock).toBe("100");
     const pushes = h.notified.length;
     h.chain.lagHead = 99n;
-    expect((await h.get(new URL(body.formats.apple).pathname)).status).toBe(403);
+    expect((await h.get(new URL(body.formats.apple).pathname)).status).toBe(503);
     h.chain.lagHead = null;
     expect(voidedSince(h, pushes)).toEqual([]);
     expect((await rec(h))!.lastIssuedTo).toBe(buyer.address);

@@ -553,7 +553,8 @@ describe("the download is the first request after the sale", () => {
     await w?.close();
   });
 
-  it("answers 403 not_owner, retires the pass, and then 404", async () => {
+  // 403 not_owner through 0.8.1. The account still holds: control_changed, 409.
+  it("answers 409 control_changed, retires the pass, and then 404", async () => {
     w = await world(
       async (parent) => {
         account = getAddress((await deploy(chain, deployer, "MockTokenBoundAccount", [parent, 1n])).address);
@@ -565,8 +566,8 @@ describe("the download is the first request after the sale", () => {
     expect((await fetch(manifest.formats.preview!)).status).toBe(200);
     await w.sellParent();
     const res = await fetch(manifest.formats.preview!);
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toBe("not_owner");
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe("control_changed");
     expect((await fetch(manifest.formats.preview!)).status).toBe(404);
     expect((await w.stores.passes.get("1"))!.lastIssuedTo).toBeNull();
   }, 60_000);

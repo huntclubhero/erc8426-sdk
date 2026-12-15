@@ -93,7 +93,7 @@ describe("post 29, claim 1: the read that admits a claim is the read that dates 
       // The next download reaches a node that is at 99.
       h.chain.lagging = 99n;
       h.chain.latestFrom = "lagging";
-      expect((await h.get(download)).status).toBe(403);
+      expect((await h.get(download)).status).toBe(503);
       // Every node has caught up. Alice held throughout.
       h.chain.fresh = 105n;
       h.chain.lagging = 105n;
@@ -295,7 +295,12 @@ describe("post 29: the issuer's own read is the moment a rental ends (ERC-721, E
     expect((await record721(h))!.lastIssuedTo).toBe(house.address);
   });
 
-  it("the renter's own refused proof is the same finding, and a stranger's refused proof is not", async () => {
+  // Through 0.8.1 a stranger's refused proof was no finding about the
+  // renter's pass. From 0.9.0 the read behind any verified proof is an
+  // observation: once the rental is over it finds the renter no longer
+  // entitled (older-reads-observed.test.ts). While the rental runs it finds
+  // nothing, as before.
+  it("the renter's own refused proof is the same finding, and so is a stranger's once the rental is over", async () => {
     const h = harness721({ entitlement: rental4907() });
     const house = newSigner();
     const guest = newSigner();
@@ -308,7 +313,7 @@ describe("post 29: the issuer's own read is the moment a rental ends (ERC-721, E
     h.clock.advance(200_000);
     h.chain.head = 150n;
     expect((await claim(h, stranger)).res.status).toBe(403);
-    expect((await record721(h))!.lastIssuedTo).toBe(guest.address);
+    expect((await record721(h))!.lastIssuedTo).toBeNull();
     expect((await claim(h, guest)).res.status).toBe(403);
     expect((await record721(h))!.lastIssuedTo).toBeNull();
   });

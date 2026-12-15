@@ -289,7 +289,11 @@ describe("review 3: what a rotate request costs with no option set", () => {
     expect({ reads: chain.reads, heads: chain.heads }).toEqual({ reads: 1, heads: 1 });
   });
 
-  it("a refused one (403): four where 0.6.1 made two (the head, and the read at the tag that the read at the head is compared with)", async () => {
+  // Through 0.8.1 a third read followed: the refused account's entitlement
+  // to acquire, taken before the pass record was looked up. From 0.9.0 the
+  // record is looked up first, and with no pass for the token nothing more
+  // is read.
+  it("a refused one (403): three where 0.6.1 made two (the head, and the read at the tag that the read at the head is compared with)", async () => {
     const chain = new HeadChain();
     const h = buildHarness({ chain });
     const owner = newSigner();
@@ -299,6 +303,6 @@ describe("review 3: what a rotate request costs with no option set", () => {
     chain.reads = 0;
     chain.heads = 0;
     expect((await h.post(`/wallet-pass/${TOKEN_ID}/rotate`, p)).status).toBe(403);
-    expect({ reads: chain.reads, heads: chain.heads }).toEqual({ reads: 3, heads: 1 });
+    expect({ reads: chain.reads, heads: chain.heads }).toEqual({ reads: 2, heads: 1 });
   });
 });

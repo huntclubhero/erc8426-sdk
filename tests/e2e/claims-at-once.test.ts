@@ -38,6 +38,14 @@ function view(kv: KeyValueStore, before: (record: PassRecord) => Promise<void>):
     ...(kv.compareAndSet ? { compareAndSet: async (k: string, a: string, b: string) => (k.includes(":pass:") && (await before(JSON.parse(b) as PassRecord)), kv.compareAndSet!(k, a, b)) } : {}),
   };
 }
+/// As a version before 0.9.0 retired a pass: no block kept. With the block
+///  kept, the seller's claim through a node behind is refused before it
+///  writes (older-reads-kept.test.ts), and the write that A1 races is never
+///  reached.
+async function asBefore090(passes: { get(key: string): Promise<PassRecord | null>; put(record: PassRecord): Promise<void> }): Promise<void> {
+  const { lost: _kept, ...record } = (await passes.get("1"))!;
+  await passes.put(record);
+}
 function gate() {
   let open!: () => void;
   const opened = new Promise<void>((r) => (open = r));
@@ -54,7 +62,8 @@ describe(`A. what the changelog says 0.7.0 did (${is070 ? "v0.7.0 sources" : "HE
     expect(first.status).toBe(200);
     sim.mine({ owners: [bob] });
     // Somebody uses the old pass through a node at the head: it is retired.
-    expect(await now.get(first.url!)).toBe(403);
+    expect(await now.get(first.url!)).toBe(409);
+    await asBefore090(lib.kvStores(kv, scope).passes);
     const behind = bound(sim);
     behind.node.at = 1n;
     let bobs: Awaited<ReturnType<typeof now.claim>> | undefined;
@@ -81,7 +90,7 @@ describe(`A. what the changelog says 0.7.0 did (${is070 ? "v0.7.0 sources" : "HE
     expect(old.status).toBe(200);
     sim.mine({ owners: [bob] });
     armed = true;
-    expect(await one.get(old.url!)).toBe(403);
+    expect(await one.get(old.url!)).toBe(409);
     expect(bobs?.status).toBe(200);
     expect(await two.get(bobs!.url!)).toBe(200);
   });
@@ -173,8 +182,10 @@ describe.each(["erc721", "erc1155"] as const)(`A. first claims at once, and a pa
 
 describe.skipIf(is070)("B. sentences of the 0.8.0 changelog", () => {
   // 503 read_failed is for a state older than the pass that shows other CONTROL.
-  // A node behind the transfer that brought the token answers as it always did.
-  it("a download answered by a node behind the SALE that brought the token to the account is 403 not_owner, and the pass is not taken", async () => {
+  // A node behind the transfer that brought the token answered 403 through
+  // 0.8.1, as it always had. From 0.9.0 the issuer says what it can tell:
+  // the read is from before the block the pass is dated with.
+  it("a download answered by a node behind the SALE that brought the token to the account is 503 read_failed, and the pass is not taken", async () => {
     const [seller, alice] = [person(), person()];
     const sim = simulated({ holder: seller.address, owners: [alice] });
     const kv = lib.memoryKv();
@@ -190,7 +201,7 @@ describe.skipIf(is070)("B. sentences of the 0.8.0 changelog", () => {
     const res = await late.issuer.handler(new Request(a.url!));
     // The pass is not taken, which is right.
     expect((await lib.kvStores(kv, scope).passes.get("1"))!.serial).toBe(record.serial);
-    expect({ status: res.status, error: ((await res.json()) as { error: string }).error }).toEqual({ status: 403, error: "not_owner" });
+    expect({ status: res.status, error: ((await res.json()) as { error: string }).error }).toEqual({ status: 503, error: "read_failed" });
   });
 
   // The same sentence where what the node behind sees is other OWNERS: this

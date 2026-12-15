@@ -78,6 +78,21 @@ export interface PassRecord {
   ///  block the log reported is kept and a loss read at that block or a
   ///  later one is acted on. Removed when the pass is dated.
   reportedAtBlock?: string;
+  /// Kept while the pass is issued to no one after a retirement, and while
+  ///  it is dark (ERC-1155): `block`, the block of the read or the transfer
+  ///  log that retired it or took it dark (decimal string), and `found`,
+  ///  the account which that read found entitled in the holder's place,
+  ///  where it found one (ERC-721: the owner at that block, where the
+  ///  entitlement policy admits it). A claim, a rotation request or a signed
+  ///  action read before `block` is a failed read: the account it would
+  ///  serve may be an earlier holder behind a node that has not reached the
+  ///  loss. Only `found` is served on such a read, with a pass dated with
+  ///  `block`. `generation` is the record's when this was written: an
+  ///  instance of an earlier version copies members it does not know onto
+  ///  the next record, and one that no longer matches is not read. Removed
+  ///  when the pass is issued again. Absent where the reader names no head
+  ///  and no transfer log gave a block: nothing can then be compared.
+  lost?: { block: string; found?: Address; generation: number };
   /// Random pass serial (PassContent.serial). Stable for one holder so
   ///  platform updates land on the same card, replaced when the holder
   ///  changes. Never derived from the token id or the holder.

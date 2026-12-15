@@ -799,7 +799,7 @@ describe("review of the fix: a loss is tested against the date of the record as 
     // The download's reads are answered by the node at 105.
     h.chain.headFrom = "lagging";
     release();
-    expect((await download).status).toBe(403);
+    expect((await download).status).toBe(503);
     const record = (await recordOf(h, alice.address))!;
     expect(record.dark).toBeUndefined();
     expect(record.lastIssuedTo).toBe(alice.address);
@@ -872,7 +872,7 @@ describe("review of the fix, second pass: the block a transfer log reported is k
       await h.issuer.onTransfer(ID, alice.address, bob.address, 105n);
       const download = new URL(first.body.formats.apple).pathname;
       // Still behind the log: refused, nothing taken.
-      expect((await h.get(download)).status).toBe(403);
+      expect((await h.get(download)).status).toBe(503);
       expect(gone((await recordOf(h, alice.address))!)).toBe(false);
       caughtUp(h);
       expect((await h.get(download)).status).toBe(403);
