@@ -212,6 +212,10 @@ export interface Issuer {
   ///  `checkHoldings` for the two accounts it names, so selling one of three
   ///  at a minimum of 1 changes nothing. Pass the log's `blockNumber` to
   ///  also catch a balance that left and came back before the check ran.
+  ///  ERC-721: the log's `blockNumber` is kept on the retired record as
+  ///  given (from 0.9.0), and a claim read before it is a failed read. Pass
+  ///  this chain's own block: one the chain has not reached keeps every
+  ///  claim on the token a failed read until the chain reaches it.
   onTransfer(tokenId: string | number | bigint, from: string, to: string, blockNumber?: bigint): Promise<boolean>;
   /// ERC-1155 binding only. Read, fresh, the entitlement of the accounts
   ///  this issuer issued a pass of `tokenId` to (all of them, or only those
@@ -2235,6 +2239,18 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
     const followed = (readController !== undefined || rotateOnReclaim) && ownKey !== true;
     return kept.found !== undefined && isAddressEqual(kept.found, account) && !followed;
   }
+  // After a retirement: whether the read that retired found `account`
+  // entitled in the holder's place, at a block after `block`. A record that
+  // cannot be read says no.
+  async function foundAfter(key: string, account: Address, block: bigint): Promise<boolean> {
+    try {
+      const after = await stores.passes.get(key);
+      const kept = after === null ? undefined : keptOf(after);
+      return kept?.found !== undefined && kept.block > block && isAddressEqual(kept.found, account);
+    } catch {
+      return false;
+    }
+  }
   function afterLoss(record: PassRecord, account: Address | undefined, block: bigint | undefined, ownKey: boolean | undefined, tokenId: string): bigint | undefined {
     const kept = keptOf(record);
     if (!kept || block === undefined || block >= kept.block) return block;
@@ -3211,6 +3227,15 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
       // see refuseIfBehind.)
       const held = datedAt(record) ?? unmarkedBlock(record);
       if (read.block !== undefined && held !== undefined && read.block < held) return { verdict: "read_failed", waited: false };
+      // A reader that names no head has only a second read to bear a loss
+      // out, and a node that lags answers the second time as it did the
+      // first: there another account's request retires nothing, as through
+      // 0.8.1 (the standard: no observation where the issuer "cannot exclude"
+      // an earlier state). So the holder's entitlement is not read for it
+      // either: the answer could change nothing, and a read that failed
+      // would fail the request. The holder's own request and a claim the
+      // read admits still act.
+      if (!own && typeof chain!.blockNumber !== "function") return still;
       try {
         if (own) {
           // A refusal for an action other than acquire may mean only that
@@ -3225,13 +3250,7 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
         // The read shows the loss. It is acted on where a read at a named
         // head bears it out, as on the holder's own link (see
         // loseIfVerified), so a node that lags takes no pass through
-        // somebody else's request either. A reader that names no head has
-        // only a second read to bear it out, and a node that lags answers
-        // the second time as it did the first: there another account's
-        // request retires nothing, as through 0.8.1 (the standard: no
-        // observation where the issuer "cannot exclude" an earlier state).
-        // The holder's own request and a claim the read admits still act.
-        if (!own && typeof chain!.blockNumber !== "function") return { verdict: null, waited: true };
+        // somebody else's request either.
         return acted(await verifiedLoss(record, holder));
       } catch (error) {
         onError(error, { operation: "holdings:lost", tokenId });
@@ -3602,6 +3621,14 @@ export function createIssuer(options: CreateIssuerOptions): Issuer {
           return null;
         }
         const seen = await judged(tokenId, record, read);
+        // A refusal whose own observation retired the pass, where the read at
+        // the head found this very account entitled in the holder's place:
+        // the refusal was read at an earlier state than one the issuer holds
+        // now (a buyer refused by a node behind the sale). A failed read, as
+        // where an earlier request kept that block. Any other refused account
+        // stays refused: the head was read after its refusal, and the two
+        // reads of one request often straddle a block with neither behind.
+        if (seen.verdict === "retired" && !read.entitled && read.block !== undefined && (await foundAfter(key, read.account, read.block))) return "read_failed";
         // Refused as a failed read, or acted on: both stand. So does a
         // judgement that waited on nothing: it is of the record as it is.
         if (seen.verdict !== null || !seen.waited) return seen.verdict;
