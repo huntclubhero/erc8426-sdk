@@ -213,9 +213,10 @@ export interface Issuer {
   ///  at a minimum of 1 changes nothing. Pass the log's `blockNumber` to
   ///  also catch a balance that left and came back before the check ran.
   ///  ERC-721: the log's `blockNumber` is kept on the retired record as
-  ///  given (from 0.9.0), and a claim read before it is a failed read. Pass
-  ///  this chain's own block: one the chain has not reached keeps every
-  ///  claim on the token a failed read until the chain reaches it.
+  ///  given (from 0.9.0), and with a reader that names its head a claim
+  ///  read before it is a failed read. Pass this chain's own block: one the
+  ///  chain has not reached keeps every claim on the token a failed read
+  ///  until the chain reaches it.
   onTransfer(tokenId: string | number | bigint, from: string, to: string, blockNumber?: bigint): Promise<boolean>;
   /// ERC-1155 binding only. Read, fresh, the entitlement of the accounts
   ///  this issuer issued a pass of `tokenId` to (all of them, or only those
@@ -374,7 +375,11 @@ export interface IssuerInternals {
   ///  Resolves to `read_failed` where the request rests on a read from before
   ///  a block the issuer holds for the pass, or cannot be placed after it:
   ///  the request is then answered 503 whatever the read found, and nothing
-  ///  is taken, issued, rotated or run on it. To `retired` where a pass was
+  ///  is issued, rotated or run on it. Nothing is taken on that read either,
+  ///  except where the request's own read at the head retired the pass and
+  ///  found the refused account entitled in the holder's place at a later
+  ///  block (a claim or a rotation request): that retirement stands, and the
+  ///  refusal is 503. To `retired` where a pass was
   ///  retired, voided or taken dark here. To null otherwise: the request is
   ///  answered as its own read says. Never throws.
   observe(tokenId: string, read: { account: Address; entitled: boolean; action: string; block?: bigint; ownKey?: boolean }): Promise<"read_failed" | "retired" | null>;

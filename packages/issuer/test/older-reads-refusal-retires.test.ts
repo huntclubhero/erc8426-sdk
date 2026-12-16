@@ -56,8 +56,10 @@ describe("0.9.0: a refusal whose own observation retires the pass", () => {
     const { h, buyer } = await sold();
     const res = await caughtUpMidway(h, () => rotation(h, buyer));
     const now = await recordOf(h);
+    expect(now.lastIssuedTo).toBeNull();
     expect(now.lost).toEqual({ block: "120", found: buyer.address, generation: now.generation });
     await expectReadFailed(res);
+    expect((await acquire(h, buyer)).res.status).toBe(200);
   });
 
   it("a third account refused the same way stays 403: the account found at 120 is the buyer", async () => {

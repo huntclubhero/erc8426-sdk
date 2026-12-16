@@ -236,7 +236,8 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
   // ERC-721: the token's pass, whichever account it is issued to. A proof
   // from the account it is issued to is that account's own loss. A proof
   // from any other account brings one read of the holder's own entitlement
-  // about: through 0.8.1 nothing was looked at there, so a sale stayed
+  // about, with a reader that names its head: through 0.8.1 nothing was
+  // looked at there, so a sale stayed
   // unobserved through the buyer's signed action and through a third
   // account's refused proof, and the seller's old link acted again when the
   // token came back.
