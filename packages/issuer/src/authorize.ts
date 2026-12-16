@@ -76,6 +76,12 @@ export type AuthorizeResult =
       /// Set on `not_owner` only: the account whose proof was verified and
       ///  which the fresh read then found not entitled.
       account?: Address;
+      /// Set on `not_owner` only, when the request set `atHead` and the
+      ///  reader could name a block: the block the refusing read was taken
+      ///  at. A refusal on a read from before a block the issuer holds for
+      ///  the pass is no verdict on the account, and is answered
+      ///  `read_failed` (see `IssuerInternals.observe`).
+      block?: bigint;
     };
 
 /// The two-check floor (Authorization of pass-reachable actions).
@@ -192,7 +198,7 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
       return { ok: false, error: "read_failed" };
     }
   }
-  if (!entitled.entitled) return { ok: false, error: "not_owner", account: parsed.address };
+  if (!entitled.entitled) return { ok: false, error: "not_owner", account: parsed.address, ...(block === undefined ? {} : { block }) };
 
   // A contract account's signature was checked in whatever state the node
   // that answered had, and what such an account answers depends on state:

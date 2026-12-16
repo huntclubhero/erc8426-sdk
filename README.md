@@ -10,7 +10,7 @@ A wallet pass is a card that ships on nearly every phone. It shows live state, l
 
 This SDK implements all three, end to end.
 
-> **Status.** ERC-8426 was merged into ethereum/ERCs on 2026-10-24 with status Draft: [the text](https://eips.ethereum.org/EIPS/eip-8426), discussion on [Ethereum Magicians](https://ethereum-magicians.org/t/erc-8426-wallet-pass-extension-for-nfts/29358). The SDK is `0.x` and tracks the merged text; breaking changes follow the spec until it is final. The example contracts are tested, not audited.
+> **Status.** ERC-8426 was merged into ethereum/ERCs on 2026-10-24 with status Draft: [the text](https://eips.ethereum.org/EIPS/eip-8426), discussion on [Ethereum Magicians](https://ethereum-magicians.org/t/erc-8426-wallet-pass-extension-for-nfts/29358). The SDK is `0.x`. It tracks the merged text, and revisions made in that discussion before they are merged: the 0.9.0 entry in [CHANGELOG.md](CHANGELOG.md) says which text it follows. Breaking changes follow the spec until it is final. The example contracts are tested, not audited.
 
 ## Packages
 

@@ -97,7 +97,7 @@ sequenceDiagram
     CL->>U: open apple or google URL
 ```
 
-A verified proof from an account that is not entitled gets exactly 403, and nothing else uses 403. A chain read that could not be taken is 503 with `Retry-After`, never a refusal.
+A verified proof from an account that is not entitled gets exactly 403, and nothing else uses 403. A chain read that could not be taken is 503 with `Retry-After`, never a refusal, and so is a read the issuer can tell was taken at a block before one it holds for the pass (a node that lags).
 
 ## A capability action
 

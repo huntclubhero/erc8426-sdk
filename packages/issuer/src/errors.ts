@@ -8,7 +8,16 @@ import { statusForError, type WalletPassErrorCode } from "@erc8426/core";
 ///  or approved for, the token (`capability.relayer`). It is a state of the
 ///  token the holder can change (remove the approval), not a verdict on the
 ///  holder, so never 403.
-export type IssuerErrorCode = WalletPassErrorCode | "invalid_request" | "method_not_allowed" | "action_failed" | "internal_error" | "relayer_has_authority";
+///  `control_changed` (409) is the code that the standard's text, as revised
+///  in its discussion and not yet merged into the published Draft, gives a
+///  request on a capability URL whose read finds that control of the account
+///  has changed while the account is still entitled
+///  (`contractAccounts.readController`).
+///  The account holds the token, so it is never 403 either: the retry is
+///  with the URLs the account's next claim is served. It is kept here and
+///  not in core's shared list, since only an issuer's capability URLs answer
+///  it; a client meets it by its status and finds the string in the body.
+export type IssuerErrorCode = WalletPassErrorCode | "invalid_request" | "method_not_allowed" | "action_failed" | "internal_error" | "relayer_has_authority" | "control_changed";
 
 export function statusForIssuerError(code: IssuerErrorCode): number {
   switch (code) {
@@ -17,6 +26,7 @@ export function statusForIssuerError(code: IssuerErrorCode): number {
     case "method_not_allowed":
       return 405;
     case "relayer_has_authority":
+    case "control_changed":
       return 409;
     case "action_failed":
     case "internal_error":

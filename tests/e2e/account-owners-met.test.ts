@@ -260,7 +260,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     // Met on that tap: they count from here on.
     expect(await w.stored()).toContain(b!.address.toLowerCase());
     await safe.remove(b!);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
     expect((await fetch(card.download)).status).toBe(404);
     expect((await w.claim(safe.by(a!))).link).not.toBe(card.link);
     expect(w.told).toEqual(["reset"]);
@@ -276,7 +276,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     expect((await fetch(card.download)).status).toBe(200);
     expect(await w.stored()).toContain(b!.address.toLowerCase());
     await safe.remove(b!);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
   }, 60_000);
 
   it("met on a pass update, with no tap by anybody", async () => {
@@ -288,7 +288,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     await w.update();
     expect(await w.stored()).toContain(b!.address.toLowerCase());
     await safe.remove(b!);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
     expect(w.errors).toEqual([]);
   }, 60_000);
 
@@ -303,7 +303,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     expect((await w.record()).owners?.threshold).toBe(1);
     await safe.threshold(2n);
     expect(await status(w.claim(safe.by(b!)))).toBe(401);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
   }, 60_000);
 
   it("a lower threshold alone brings nobody new: nothing is stored, and raising it back ends nothing", async () => {
@@ -371,7 +371,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     expect(await w.stored()).toContain(b!.address.toLowerCase());
     await safe.remove(b!);
     await settle();
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
     expect(w.errors).toEqual([]);
   }, 60_000);
 
@@ -405,7 +405,7 @@ describe.each(["erc721", "erc1155"] as const)("owners met after the last claim, 
     const card = await w.claim(safe.by(many[0]!));
     expect(await w.stored()).toHaveLength(32);
     await safe.add(extra!);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
     expect(w.told).toEqual(["reset"]);
   }, 120_000);
 });
@@ -420,7 +420,7 @@ describe("owners met after the last claim, erc1155 holdings check", () => {
     await w.issuer.checkHoldings(77n, { accounts: [safe.address] });
     expect(await w.stored()).toContain(b!.address.toLowerCase());
     await safe.remove(b!);
-    expect(await w.tap(card.link)).toBe(403);
+    expect(await w.tap(card.link)).toBe(409);
     expect(w.errors).toEqual([]);
   }, 60_000);
 });

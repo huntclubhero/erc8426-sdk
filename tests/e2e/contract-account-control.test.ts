@@ -270,13 +270,15 @@ describe("contractAccounts.readController: a controller change is a loss of enti
       expect((await w.post(aliceLink)).status).toBe(200);
     });
 
-    it("after she sells the parent token her link is refused (403 not_owner) and nothing runs", async () => {
+    // Through 0.8.1 this was 403 not_owner. The account still holds the pet:
+    // from 0.9.0 the answer is the standard's control_changed, 409.
+    it("after she sells the parent token her link is refused (409 control_changed) and nothing runs", async () => {
       await w.sellParent();
       expect(await ownerOfPet(w)).toBe(w.account.address);
       const before = await w.cares();
       const res = await w.post(aliceLink);
-      expect(res.status).toBe(403);
-      expect(await errorOf(res)).toBe("not_owner");
+      expect(res.status).toBe(409);
+      expect(await errorOf(res)).toBe("control_changed");
       expect(await w.cares()).toBe(before);
     });
 
@@ -456,7 +458,12 @@ describe("contractAccounts.readController: a controller change is a loss of enti
       await w?.close();
     });
 
-    it("a contract account's pass has no stored controller, so it is retired once and claimed again", async () => {
+    // Through 0.8.1 such a pass was refused on its next use and retired,
+    // once. From 0.9.0 nothing is compared where no read of control is held
+    // (the standard: "it compares nothing until after that account's next
+    // claim"): the link goes on working, and the account's next claim, where
+    // the read begins to be held, is a first claim.
+    it("a contract account's pass holds no read of control, so nothing is compared until its next claim, which is a first claim", async () => {
       w = await world();
       await w.client.getManifest(w.token, { signer: signerFor(w, w.alice) });
       const oldLink = await w.feedLink();
@@ -466,10 +473,12 @@ describe("contractAccounts.readController: a controller change is a loss of enti
       expect((await w.stores.passes.get("1"))!.controller).toBeUndefined();
 
       w.redeploy({ contractAccounts: { readController: erc6551Controller(chain.publicClient) } });
-      // Nothing says who controlled the account when the link was issued.
-      expect((await w.post(oldLink)).status).toBe(403);
-      expect((await w.post(oldLink)).status).toBe(404);
+      // Nothing says who controlled the account when the link was issued,
+      // and nothing is held to compare with: the link is not refused.
+      expect((await w.post(oldLink)).status).toBe(200);
+      expect((await w.post(oldLink)).status).toBe(200);
       await w.client.getManifest(w.token, { signer: signerFor(w, w.alice) });
+      expect((await w.post(oldLink)).status).toBe(404);
       expect((await w.post(await w.feedLink())).status).toBe(200);
       // An externally owned account's pass carries over untouched.
       expect((await w.post(carolLink)).status).toBe(200);
@@ -574,13 +583,14 @@ describe("erc6551Controller", () => {
     expect(await read(smart.address, {})).toBeNull();
   });
 
-  it("walks to the top of nested accounts, and refuses to go deeper than maxDepth", async () => {
+  it("walks to the top of nested accounts, and past maxDepth answers the account at the bound as not followed", async () => {
     // inner is bound to parent #2, which the outer account (bound to parent
     // #1, now Bob's) owns: whoever owns parent #1 controls both.
     await send(chain, deployer, w.parent.address, w.parent.abi, "mint", [w.account.address]);
     const inner = await deploy(chain, deployer, "MockTokenBoundAccount", [w.parent.address, 2n]);
     expect(await erc6551Controller(chain.publicClient)(inner.address, {})).toBe(w.bob.address);
-    await expect(erc6551Controller(chain.publicClient, { maxDepth: 0 })(inner.address, {})).rejects.toThrow(/nested/);
+    // Through 0.8.1 this threw. The holder of the one token followed, and no word on who controls it.
+    expect(await erc6551Controller(chain.publicClient, { maxDepth: 0 })(inner.address, {})).toEqual({ controller: w.account.address, followed: false });
   });
 
   it("throws when the node gives no answer, and when the bound token lives on a chain it has no client for", async () => {
@@ -702,7 +712,7 @@ describe("ERC-1155 binding: the same change, one record per id and account", () 
     expect((await post(aliceLink)).status).toBe(200);
     await sell();
     const count = stamped.length;
-    expect((await post(aliceLink)).status).toBe(403);
+    expect((await post(aliceLink)).status).toBe(409);
     expect((await post(aliceLink)).status).toBe(404);
     expect(stamped.length).toBe(count);
     expect((await post(daveLink)).status).toBe(200);

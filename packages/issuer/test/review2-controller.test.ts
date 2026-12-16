@@ -73,9 +73,19 @@ class FakeChainWithHead extends FakeChain {
   }
 }
 
+/// The same, naming its head as a `latest` reader does. From 0.9.0 a read of
+///  control retires a pass only where it can be placed after the read that
+///  is held, which takes a head (control-unplaced.test.ts has the reader
+///  that names none: nothing is retired there).
+class FakeChain1155WithHead extends FakeChain1155 {
+  head = 100n;
+  async blockNumber(): Promise<bigint> {
+    return this.head;
+  }
+}
+
 type H1155 = Harness & { chain: FakeChain1155 };
-function harness1155(overrides: Partial<CreateIssuerOptions>): H1155 {
-  const chain = new FakeChain1155();
+function harness1155(overrides: Partial<CreateIssuerOptions>, chain: FakeChain1155 = new FakeChain1155()): H1155 {
   const h = buildHarness({
     standard: "erc1155",
     chain,
@@ -101,7 +111,7 @@ const voided = (h: Harness, serial: string) => h.notified.filter((n) => n.ctx.co
 describe("ERC-1155: checkHoldings and onTransfer take the controller read before reviving or refreshing a pass", () => {
   it("a dark pass whose account changed hands is not revived by checkHoldings: it is retired, and the old card is told it was superseded", async () => {
     const c = controllers();
-    const h = harness1155({ ...signedOnly, verifier: c.verifier, contractAccounts: { readController: c.readController } });
+    const h = harness1155({ ...signedOnly, verifier: c.verifier, contractAccounts: { readController: c.readController } }, new FakeChain1155WithHead());
     expect(h.issuer.config.lostEntitlement).toBe("dark");
     const account = newSigner().address;
     const alice = newSigner();
@@ -154,7 +164,7 @@ describe("ERC-1155: checkHoldings and onTransfer take the controller read before
 
   it("with updateRate off, a transfer that leaves the account holding pushes nothing live to the previous controller's card: the pass is retired", async () => {
     const c = controllers();
-    const h = harness1155({ updateRate: false, verifier: c.verifier, contractAccounts: { readController: c.readController } });
+    const h = harness1155({ updateRate: false, verifier: c.verifier, contractAccounts: { readController: c.readController } }, new FakeChain1155WithHead());
     const account = newSigner().address;
     const alice = newSigner();
     h.chain.setBalance(ID, account, 2n);
@@ -178,7 +188,7 @@ describe("ERC-1155: checkHoldings and onTransfer take the controller read before
 
   it("the same state through onPassUpdate retires the pass too", async () => {
     const c = controllers();
-    const h = harness1155({ ...signedOnly, verifier: c.verifier, contractAccounts: { readController: c.readController } });
+    const h = harness1155({ ...signedOnly, verifier: c.verifier, contractAccounts: { readController: c.readController } }, new FakeChain1155WithHead());
     const account = newSigner().address;
     const alice = newSigner();
     h.chain.setBalance(ID, account, 1n);
@@ -366,14 +376,15 @@ describe("DOCUMENTED LIMIT: where the block test for a controller read does not 
     h.notified.length = 0;
     const res = await h.post(link);
     otherChainLags = false;
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(409);
 
     // The limit: the new controller's pass is retired, and they claim again.
     const after = (await h.issuer.stores.passes.get(TOKEN_ID))!;
     expect(after.serial).not.toBe(bobs.serial);
     expect(after.lastIssuedTo).toBeNull();
     expect(voided(h, bobs.serial).length).toBeGreaterThan(0);
-    expect((await h.post(link)).status).toBe(404);
+    // A request that differs in a byte: the same bytes inside the repeat window get the 409 again (control-changed-repeat.test.ts).
+    expect((await h.post(link, { attempt: "later" })).status).toBe(404);
   });
 
   /// controller.ts, ControllerReader: "A reader that ignores it reads at its
@@ -399,10 +410,11 @@ describe("DOCUMENTED LIMIT: where the block test for a controller read does not 
 
     chain.head = 111n;
     lagging = true;
-    expect((await h.post(link)).status).toBe(403);
+    expect((await h.post(link)).status).toBe(409);
     lagging = false;
     expect((await h.issuer.stores.passes.get(TOKEN_ID))!.lastIssuedTo).toBeNull();
-    expect((await h.post(link)).status).toBe(404);
+    // A request that differs in a byte: the same bytes inside the repeat window get the 409 again (control-changed-repeat.test.ts).
+    expect((await h.post(link, { attempt: "later" })).status).toBe(404);
   });
 
   it("a reader that honours blockNumber: the same lagging node takes nothing (the head it names is behind the pass's date)", async () => {
@@ -436,11 +448,15 @@ describe("DOCUMENTED LIMIT: where the block test for a controller read does not 
 });
 
 describe("DOCUMENTED LIMIT: readController turned on over a pass that has no block", () => {
-  /// controller.ts, ContractAccountsConfig.readController: "(A pass that
-  ///  also has no block a read was taken at, issued by a version before
-  ///  0.5.3, is refused on every use and not retired, like every loss of
-  ///  such a pass; its holder's next claim replaces it.)"
-  it("with a reader that names blocks, such a pass is refused on every use, not retired, and replaced by its holder's next claim", async () => {
+  /// controller.ts, ContractAccountsConfig.readController: "A pass issued
+  ///  before the option was set holds no read of control, and nothing is
+  ///  compared with nothing: its links and its file go on working, and no
+  ///  pass update or holdings check takes it. Its account's next claim is
+  ///  where the read begins to be held".
+  ///  Through 0.8.1 this pass was refused on every use (403) and not retired.
+  ///  A pass that HOLDS a read of control and no block is the one that is
+  ///  refused on every use now, as control_changed: control-unplaced.test.ts.
+  it("with a reader that names blocks, such a pass is compared with nothing on its next uses, not retired, and replaced by its holder's next claim", async () => {
     const stores = memoryStores();
     // Issued without the option, through a reader that named no block: the
     // record carries no block, as one from a version before passes were dated.
@@ -458,13 +474,13 @@ describe("DOCUMENTED LIMIT: readController turned on over a pass that has no blo
     chain.setOwner(TOKEN_ID, account.address);
     const h = buildHarness({ stores, chain, contractAccounts: { readController: c.readController } });
 
-    for (let use = 0; use < 3; use++) expect((await h.post(links.feed!)).status).toBe(403);
+    for (let use = 0; use < 3; use++) expect((await h.post(links.feed!, { attempt: String(use) })).status).toBe(200);
     expect((await h.issuer.onPassUpdate(TOKEN_ID)).rotated).toEqual([]);
     const after = (await stores.passes.get(TOKEN_ID))!;
     expect(after.serial).toBe(issued.serial);
     expect(after.lastIssuedTo).toBe(account.address);
-    expect(h.notified).toEqual([]);
-    expect(h.executed).toEqual([]);
+    expect(voided(h, issued.serial)).toEqual([]);
+    expect(h.executed.length).toBe(3);
 
     // Its holder's next claim replaces it: new serial, the old one superseded, a link that works.
     expect((await claim(h, account)).res.status).toBe(200);
@@ -494,7 +510,9 @@ describe("erc6551Controller: the block its reads are taken at", () => {
     return { client, calls };
   }
 
-  it("the blockTag option puts every plain read at that tag; a named block wins over it; a token bound account costs three reads", async () => {
+  // Three reads through 0.8.1. From 0.9.0 the holder of the bound token is
+  // asked for its owners as well (control-holder-read.test.ts).
+  it("the blockTag option puts every plain read at that tag; a named block wins over it; a token bound account costs four reads", async () => {
     const { client, calls } = recordingClient();
     const read = erc6551Controller(client, { blockTag: "finalized" });
     expect(await read(TBA, {})).toBe(OWNER);
@@ -502,6 +520,7 @@ describe("erc6551Controller: the block its reads are taken at", () => {
       { functionName: "token", blockTag: "finalized" },
       { functionName: "ownerOf", blockTag: "finalized" },
       { functionName: "token", blockTag: "finalized" },
+      { functionName: "getOwners", blockTag: "finalized" },
     ]);
     calls.length = 0;
     expect(await read(TBA, { blockNumber: 7n })).toBe(OWNER);
@@ -509,6 +528,7 @@ describe("erc6551Controller: the block its reads are taken at", () => {
       { functionName: "token", blockNumber: 7n },
       { functionName: "ownerOf", blockNumber: 7n },
       { functionName: "token", blockNumber: 7n },
+      { functionName: "getOwners", blockNumber: 7n },
     ]);
   });
 
@@ -521,14 +541,17 @@ describe("erc6551Controller: the block its reads are taken at", () => {
     expect(calls).toEqual([{ functionName: "ownerOf", blockTag: "finalized" }]);
     calls.length = 0;
     expect(await erc6551Controller(client)(TBA, {})).toBe(OWNER);
-    expect(calls).toEqual([{ functionName: "token" }, { functionName: "ownerOf" }, { functionName: "token" }]);
+    expect(calls).toEqual([{ functionName: "token" }, { functionName: "ownerOf" }, { functionName: "token" }, { functionName: "getOwners" }]);
   });
 });
 
 describe("ERC-721 pass update after a controller change", () => {
   it("pushes the old serial as superseded and nothing live", async () => {
     const c = controllers();
-    const h = buildHarness({ contractAccounts: { readController: c.readController } });
+    // A reader that names its head: the change can then be placed after the
+    // read that is held (see FakeChain1155WithHead).
+    const chain = new FakeChainWithHead();
+    const h = { ...buildHarness({ chain, contractAccounts: { readController: c.readController } }), chain };
     const account = newSigner();
     c.set(account.address, newSigner().address);
     await issuePassTo(h, account);

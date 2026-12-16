@@ -235,7 +235,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
 
     await account.sell(alice!, bob!);
     const ran = w.acted.length;
-    expect(await w.tap(first.link)).toBe(403);
+    expect(await w.tap(first.link)).toBe(409);
     expect(await w.tap(first.link)).toBe(404);
     expect((await fetch(first.download)).status).toBe(404);
     expect(w.acted.length).toBe(ran);
@@ -256,7 +256,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
       const a = await w.claim(safe.by(alice!));
       expect(await w.claim(safe.by(bob!))).toEqual(a);
       await safe.remove(alice!);
-      expect(await w.tap(a.link)).toBe(read ? 403 : 200);
+      expect(await w.tap(a.link)).toBe(read ? 409 : 200);
       if (!read) continue;
       expect(w.told).toEqual(["reset"]); // The token did not move.
       const b = await w.claim(safe.by(bob!));
@@ -274,7 +274,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
       const old = await w.claim(safe.by(alice!));
       await safe.remove(alice!);
       if (seen === "claim") expect((await w.claim(safe.by(bob!))).link).not.toBe(old.link);
-      if (seen === "download") expect((await fetch(old.download)).status).toBe(403);
+      if (seen === "download") expect((await fetch(old.download)).status).toBe(409);
       if (seen === "update") await w.update();
       expect(await w.tap(old.link), seen).toBe(404);
       expect(w.told, seen).toEqual(["reset"]);
@@ -295,7 +295,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     // The one who was added is followed from the next claim on.
     expect(await w.stored()).toEqual([alice!, eve!].map((o) => o.address.toLowerCase()).sort());
     await safe.remove(eve!);
-    expect(await w.tap(a.link)).toBe(403);
+    expect(await w.tap(a.link)).toBe(409);
   }, 60_000);
 
   it("the threshold raised ends it: one owner alone could no longer claim; lowered, it ends nothing", async () => {
@@ -310,7 +310,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     expect(await w.claim(safe.by(alice!))).toEqual(both);
     await safe.threshold(2n);
     expect(await status(w.claim(safe.by(alice!)))).not.toBe(200);
-    expect(await w.tap(both.link)).toBe(403);
+    expect(await w.tap(both.link)).toBe(409);
   }, 60_000);
 
   it("a co-signer removed after the threshold was lowered ends it", async () => {
@@ -323,7 +323,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     expect(await w.tap(a.link)).toBe(200);
     await safe.remove(y);
     expect(await status(w.claim(safe.by(y)))).not.toBe(200);
-    expect(await w.tap(a.link)).toBe(403);
+    expect(await w.tap(a.link)).toBe(409);
   }, 60_000);
 
   it("an owner who was shown the card and never signed is removed: it ends", async () => {
@@ -332,7 +332,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     const w = await world(standard, safe.address, owners());
     const a = await w.claim(safe.by(x!));
     await safe.remove(z!);
-    expect(await w.tap(a.link)).toBe(403);
+    expect(await w.tap(a.link)).toBe(409);
   }, 60_000);
 
   it("claimed with a message the Safe approved on chain, after another owner's claim: a removed owner ends it all the same", async () => {
@@ -343,7 +343,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     const approved: WalletPassSigner = { address: safe.address, signMessage: async ({ message }) => (await safe.approve(message), "0x") };
     expect(await w.claim(approved)).toEqual(a);
     await safe.remove(mallory!);
-    expect(await w.tap(a.link)).toBe(403);
+    expect(await w.tap(a.link)).toBe(409);
   }, 60_000);
 
   // The reference account has no ERC-1155 receiver, so it cannot hold one.
@@ -359,7 +359,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
     await safe.threshold(1n);
     expect(await w.tap(a.link)).toBe(200);
     await safe.remove(y);
-    expect(await w.tap(a.link)).toBe(403);
+    expect(await w.tap(a.link)).toBe(409);
     expect(w.told).toEqual(["reset"]);
   }, 60_000);
 
@@ -472,7 +472,7 @@ describe.each(["erc721", "erc1155"] as const)("contractAccountController, %s", (
       expect(fresh.link).not.toBe(old.link);
       expect(await w.claim(safe.by(bob!))).toEqual(fresh);
       await safe.remove(alice!);
-      expect(await w.tap(fresh.link)).toBe(403);
+      expect(await w.tap(fresh.link)).toBe(409);
     }
   }, 60_000);
 

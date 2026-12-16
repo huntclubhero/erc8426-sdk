@@ -15,15 +15,15 @@ import {
   type PassFileProvider,
 } from "@erc8426/core";
 
-import { defaultConfirmPage, resultPage, withLinkPageHeaders } from "./capability.js";
+import { defaultConfirmPage, isLinkTokenShape, resultPage, withLinkPageHeaders } from "./capability.js";
 import type { AuthorizeInput } from "./authorize.js";
 import { normalizeOrigin, type ActionDefinition, type LinkPageContext } from "./config.js";
 import type { EntitlementResult } from "./entitlement.js";
 import type { RateLimitRule } from "./rateLimit.js";
-import { RepeatCoalescer, errorCodeOf, memoryRepeatStore, sha256Hex, type RecordedOutcome } from "./repeat.js";
+import { RepeatCoalescer, errorCodeOf, fromOutcome, memoryRepeatStore, sha256Hex, toOutcome, type RecordedOutcome } from "./repeat.js";
 import { ActionError, IssuerError, statusForIssuerError, type IssuerErrorCode } from "./errors.js";
 import type { IssuerInternals } from "./issuer.js";
-import { passKeyFor } from "./stores.js";
+import type { PassRecord } from "./stores.js";
 
 /// The HTTP surface, on the WHATWG Fetch API so one handler serves Next.js
 ///  route handlers, Hono, Bun, Deno, Cloudflare Workers and (through node.ts)
@@ -40,6 +40,12 @@ import { passKeyFor } from "./stores.js";
 ///
 ///  Every response is `Cache-Control: no-store`: clients MUST NOT durably
 ///  cache acquisition URLs, and a challenge is single-use.
+
+/// What a person is told where a request on a capability URL finds that
+///  control of the account has changed (`control_changed`, 409): the words
+///  the built-in result page shows, and the `message` member of the JSON
+///  answer.
+const CONTROL_CHANGED_MESSAGE = "Control of this account has changed. Add the pass again from the account.";
 
 /// Largest request body read before authentication, in bytes.
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -223,29 +229,42 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     return statusForIssuerError(authError) === 401 ? error(authError, { challenge }) : error(authError);
   }
 
-  // ERC-1155 binding. A proof that verified, from an account the fresh read
-  // then found short, is the same finding as a link or a download refused
-  // by that read: the issuer acts on it on this request (retires the pass or
-  // takes it dark) and does not wait for an event or a timer. A refusal for
-  // an action other than acquire may mean only that the account is not
-  // entitled to that action, so the pass is touched only when the account is
-  // not entitled to hold it either. Never throws: the refusal stands, and
-  // the next read acts if this one could not.
+  // A verified proof whose fresh read found the account not entitled. The
+  // read is an observation (see `IssuerInternals.observe`), and the issuer
+  // acts on it on this request, without waiting for an event or a timer.
+  // ERC-1155: the refused account's own pass is retired or taken dark.
+  // ERC-721: the token's pass, whichever account it is issued to. A proof
+  // from the account it is issued to is that account's own loss. A proof
+  // from any other account brings one read of the holder's own entitlement
+  // about, with a reader that names its head: through 0.8.1 nothing was
+  // looked at there, so a sale stayed
+  // unobserved through the buyer's signed action and through a third
+  // account's refused proof, and the seller's old link acted again when the
+  // token came back.
   //
-  // ERC-721: the same, when the account is the one the token's pass is
-  // issued to. Any other account's refusal says nothing about that pass.
-  async function actOnLoss(result: { error: AuthError; account?: Address }, tokenId: string, action: string): Promise<void> {
-    if (result.error !== "not_owner" || !result.account) return;
-    try {
-      if (action !== ACQUIRE_ACTION && (await x.entitled(tokenId, result.account, ACQUIRE_ACTION)).entitled) return;
-      const is1155 = config.standard === "erc1155";
-      const record = await x.stores.passes.get(passKeyFor(tokenId, is1155 ? result.account : null));
-      if (!record) return;
-      if (is1155 || (record.lastIssuedTo !== null && isAddressEqual(record.lastIssuedTo, result.account))) await x.lost(record);
-    } catch {
-      // Left to the next read.
-    }
+  // Returns the code the request is refused with. `not_owner` says do not
+  // retry, so it is for a refusal on a read at or after the block the issuer
+  // holds for the pass, or where the two cannot be compared. A refusal on a
+  // read from before that block is `read_failed`: the issuer can tell that
+  // the read is older, and the account may have become entitled since.
+  // Never throws: the refusal stands, and the next read acts if this one
+  // could not.
+  async function refusal(result: { error: AuthError; account?: Address; block?: bigint }, tokenId: string, action: string): Promise<AuthError> {
+    if (result.error !== "not_owner" || !result.account) return result.error;
+    const seen = await x.observe(tokenId, { account: result.account, entitled: false, action, ...(result.block === undefined ? {} : { block: result.block }) });
+    return seen === "read_failed" ? "read_failed" : "not_owner";
   }
+
+  // A request on a capability URL whose read found that another party
+  // controls the account now. The account still holds the token, so this is
+  // no verdict on it: `control_changed` (409), with words for a person, and
+  // the retry is with the URLs the account's next claim is served. Where the
+  // read turned out to be of an earlier state than the pass it is a failed
+  // read (503), as for any loss.
+  async function controlChanged(record: PassRecord): Promise<Response> {
+    return answerFor((await x.controllerLost(record)).code);
+  }
+  const answerFor = (code: "control_changed" | "read_failed"): Response => (code === "control_changed" ? error(code, { message: CONTROL_CHANGED_MESSAGE }) : error(code));
 
   function corsHeaders(request: Request): Record<string, string> {
     const cors = config.cors;
@@ -373,10 +392,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // The read that admits the claim is taken at a head the node has just
     // named, and that block dates the pass (see recordIssuance).
     const result = await x.authorize({ ...proof.proof, tokenId, action: ACQUIRE_ACTION, atHead: true });
-    if (!result.ok) {
-      await actOnLoss(result, tokenId, ACQUIRE_ACTION);
-      return refuse(result.error, challenge);
-    }
+    if (!result.ok) return refuse(await refusal(result, tokenId, ACQUIRE_ACTION), challenge);
     // A first claim rotates before the manifest is built. Another entitled
     // account under an additive policy shares the holder of record's pass,
     // so the pass is always rendered for the holder of record.
@@ -446,10 +462,13 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
       key,
       async () => {
         const result = await x.authorize({ ...proof.proof, tokenId, action, ...(freshRead ? { freshRead } : {}) });
-        if (!result.ok) {
-          await actOnLoss(result, tokenId, action);
-          return refuse(result.error, challengeUri);
-        }
+        if (!result.ok) return refuse(await refusal(result, tokenId, action), challengeUri);
+        // The read that admits the account is an observation too: where the
+        // pass is issued to another account, that account's entitlement is
+        // read, and where the read rests on an earlier state of the chain
+        // than one the issuer holds for the pass, nothing runs on it. The
+        // test is made here, in the step that runs the action.
+        if ((await x.observe(tokenId, { account: result.account, entitled: true, action, ownKey: result.ownKey })) === "read_failed") return error("read_failed");
         return execute(def, { tokenId, action, account: result.account, via: result.via, path: "signed", params: body.params, request });
       },
       recordIfNonceSpent,
@@ -469,16 +488,17 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // rotation supersedes the installed pass of whoever holds it now, so it
     // is held to the block that pass is dated with (see rotateOnRequest).
     const result = await x.authorize({ ...proof.proof, tokenId, action: ROTATE_ACTION, atHead: true });
-    if (!result.ok) {
-      await actOnLoss(result, tokenId, ROTATE_ACTION);
-      return refuse(result.error, challengeUri);
-    }
+    if (!result.ok) return refuse(await refusal(result, tokenId, ROTATE_ACTION), challengeUri);
     // Rotation retires the holder's links, so the prover must be the holder
     // of record or entitled to acquire right now. An account entitled to
     // rotate but excluded from acquire (an owner during an exclusive rental)
     // cannot use it to disturb the renter's pass.
+    // That is judged again on the record the rotation is written over (see
+    // rotateOnRequest): the pass can change hands while this request's
+    // reads are in flight.
     const holder = await x.holderOf(tokenId, result.account);
-    if (!holder || !isAddressEqual(holder, result.account)) {
+    const acquires = !holder || !isAddressEqual(holder, result.account);
+    if (acquires) {
       let entitled;
       try {
         entitled = await x.entitled(tokenId, result.account, ACQUIRE_ACTION);
@@ -487,10 +507,25 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
       }
       if (!entitled.entitled) return error("not_owner");
     }
+    // The read behind the proof is an observation, as on every signed route:
+    // where the pass is issued to another account that is no longer
+    // entitled (the buyer rotates before it claims), that account's pass is
+    // retired here, and its links with it, which is what the request asked
+    // for. Through 0.8.1 the links were replaced and the record stayed
+    // issued to the seller.
+    const seen = await x.observe(tokenId, { account: result.account, entitled: true, action: ROTATE_ACTION, ownKey: result.ownKey, ...(result.block === undefined ? {} : { block: result.block }) });
+    if (seen === "read_failed") return error("read_failed");
     // The response never carries the manifest: a proof for any other action
     // MUST NOT resolve it. The holder re-adds the new pass with an acquire
     // proof, and the holder of record is unchanged.
-    await x.rotateOnRequest(tokenId, result.account, result.block);
+    if (seen !== "retired") {
+      try {
+        await x.rotateOnRequest(tokenId, result.account, result.block, result.ownKey, acquires);
+      } catch (e) {
+        if (e instanceof IssuerError && e.code === "not_owner") return error("not_owner");
+        throw e;
+      }
+    }
     return json(200, { ok: true, rotated: true });
   }
 
@@ -537,6 +572,110 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     );
   }
 
+  // THE REPEAT OF THE REQUEST THAT RETIRED ITS OWN LINK. A link whose read
+  // finds a change of control is answered `control_changed`, and that read
+  // retires the link. The phone that dropped the answer sends the same
+  // request again, and the link no longer resolves: without more, the person
+  // would be told `unknown_capability` ("no retry helps") in place of "claim
+  // again from the account". The standard: a repeat of a request still in
+  // progress, or completed inside the window, gets that request's outcome,
+  // and the exception is a repeat whose fresh read no longer finds the
+  // account entitled, which a change of control is not.
+  //
+  // The same two halves as every repeat here (repeat.ts):
+  //
+  // - While the request is in progress (the retirement waits on the pushes
+  //   that tell each card it is superseded), an identical repeat that finds
+  //   the link gone waits for it and gets its answer, whatever that is. In
+  //   this process only, as for every request in flight.
+  // - Once it is done, it leaves its answer for the window only where it
+  //   retired the link itself, under the link and the bytes of the request,
+  //   with the record that retirement wrote. An identical repeat gets that
+  //   answer while the record is still that one (issued to no one, and no
+  //   retirement since: the generation has not moved) and the fresh
+  //   entitlement read finds the account still holding. Otherwise it is a
+  //   new request on a link that does not resolve: 404. Where a read it
+  //   needs cannot be taken, 503.
+  //
+  // So a request that did not retire the link (another request had, a claim
+  // had, its read could not be placed or was older) leaves nothing, and a
+  // link retired by any other request answers `unknown_capability`. The key
+  // is hashed, so its length does not follow the URL a caller sends.
+  const retiringKey = async (request: Request, linkToken: string, text: string) =>
+    `${scope}:link-retired:${await sha256Hex([linkToken, new URL(request.url).search].join("\u0000"))}:${await bodyHash(request, text)}`;
+  type Served = { tokenId: string; holder: Address; action: string };
+  type KeptAnswer = Served & { record: string; generation: number; outcome: RecordedOutcome };
+  type Done = { served: Served; outcome: RecordedOutcome };
+  // Every request of these bytes still running, each on its own: one that
+  // ends early never hides one that is still at work.
+  const retiringInFlight = new Map<string, Set<Promise<Done>>>();
+  async function answerControlChanged(request: Request, linkToken: string, text: string, served: Served, record: PassRecord): Promise<Response> {
+    if (!repeats) return controlChanged(record);
+    const key = await retiringKey(request, linkToken, text);
+    const work = (async (): Promise<Done> => {
+      const lost = await x.controllerLost(record);
+      const outcome = await toOutcome(answerFor(lost.code));
+      if (lost.retired) {
+        const kept: KeptAnswer = { ...served, record: lost.retired.key, generation: lost.retired.generation, outcome };
+        try {
+          await repeats.keep(key, { status: 0, headers: {}, body: JSON.stringify(kept) });
+        } catch (e) {
+          x.onError(e, { operation: "repeat:keep", tokenId: served.tokenId });
+        }
+      }
+      return { served, outcome };
+    })();
+    let running = retiringInFlight.get(key);
+    if (!running) retiringInFlight.set(key, (running = new Set()));
+    running.add(work);
+    try {
+      return fromOutcome((await work).outcome);
+    } finally {
+      running.delete(work);
+      if (running.size === 0 && retiringInFlight.get(key) === running) retiringInFlight.delete(key);
+    }
+  }
+  async function retiringAnswer(request: Request, linkToken: string, text: string): Promise<Response | null> {
+    // Only a value shaped like a link the issuer mints can have been kept: anything else reads no store.
+    if (!repeats || config.mode !== "gated" || !config.capability.enabled || !isLinkTokenShape(linkToken)) return null;
+    const key = await retiringKey(request, linkToken, text);
+    const repeated = (outcome: RecordedOutcome) => {
+      const response = fromOutcome(outcome);
+      response.headers.set("X-Wallet-Pass-Repeat", "true");
+      return response;
+    };
+    // Requests of these bytes still running: wait for all of them, so that
+    // the one that retires the link has left its answer.
+    const running = retiringInFlight.get(key);
+    const waited = running && running.size > 0 ? await Promise.all([...running]) : [];
+    let kept: KeptAnswer | null = null;
+    // A store that cannot be read says nothing either way: a failed read, unless a running request answers.
+    let unread = false;
+    try {
+      const recalled = await repeats.recall(key);
+      kept = recalled ? (JSON.parse(recalled.body) as KeptAnswer | null) : null;
+    } catch {
+      unread = true;
+    }
+    if (!kept || typeof kept !== "object" || !kept.outcome || typeof kept.record !== "string" || typeof kept.generation !== "number") kept = null;
+    try {
+      if (kept) {
+        // Still the retirement that request made: issued to no one, and nothing since.
+        const current = await x.stores.passes.get(kept.record);
+        const unchanged = current !== null && current.lastIssuedTo === null && current.generation === kept.generation;
+        // The fresh read comes before any recorded answer, here as everywhere, and decides.
+        if (unchanged) return (await x.entitled(kept.tokenId, kept.holder, kept.action)).entitled ? repeated(kept.outcome) : null;
+      }
+      // A repeat of a request that was running when it came, and that left
+      // nothing: that request's answer, after the same fresh read.
+      const first = waited[0];
+      if (first && (await x.entitled(first.served.tokenId, first.served.holder, first.served.action)).entitled) return repeated(first.outcome);
+    } catch {
+      return error("read_failed");
+    }
+    return unread ? error("read_failed") : null;
+  }
+
   // POST {base}/links/:link. The capability URL stands in for check (1);
   // check (2), the fresh entitlement read of the holder the link was issued
   // to, runs unconditionally.
@@ -555,7 +694,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     // action once and gets one answer twice. A body that differs in any
     // byte (the confirm page's per-tap `attempt` field) is a new request.
     const resolved = await resolveActionLink(linkToken);
-    if (!resolved) return error("unknown_capability");
+    if (!resolved) return (await retiringAnswer(request, linkToken, text)) ?? error("unknown_capability");
     const { binding, record, def } = resolved;
     const holder = record.lastIssuedTo;
     // A link minted for one subject (a proposal, a round) ends with it. The
@@ -620,20 +759,26 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
       if (!entitled.entitled) {
         // The issuer just took the read that shows the loss, so it acts on
         // it now, under both bindings: otherwise this link would answer
-        // again when the entitlement came back.
-        await x.lost(record);
-        return error("not_owner");
+        // again when the entitlement came back. Where it can tell that the
+        // read is older than the pass, the answer is a failed read.
+        return error(await x.lost(record));
       }
       // The account still holds, but another party controls it now: the
       // link was issued to the previous controller and authorizes nobody.
-      // The issuer just read the change, so it retires the pass now.
-      if (control.changed) return error(await x.controllerLost(record));
+      // The issuer just read the change, so it retires the pass now, where
+      // that read can be placed after the one it holds.
+      if (control.changed) return answerControlChanged(request, linkToken, text, { tokenId: binding.tokenId, holder, action: binding.name }, record);
       if (authority) {
         const how = authority.as === "owner" ? "owns this token" : authority.as === "approved" ? "is approved for this token" : "is approved for all of the owner's tokens";
         return error("relayer_has_authority", {
           message: `The relayer that sends this action (${authority.relayer}) ${how}, so it is not limited to what a pass link may do. Remove that approval, or use the signed action.`,
         });
       }
+      // The link was resolved before the reads above, and they were awaited:
+      // a claim, or its holder's rotation request, can have retired it while
+      // they were in flight. It is looked up once more here, in the step
+      // that runs the action, and nothing runs on a link that is gone.
+      if ((await x.settled(record, { kind: "action", name: binding.name })) !== "live") return error("unknown_capability");
       return execute(def, {
         tokenId: binding.tokenId,
         action: binding.name,
@@ -662,10 +807,7 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     } catch {
       return error("read_failed");
     }
-    if (!entitled.entitled) {
-      await x.lost(record);
-      return error("not_owner");
-    }
+    if (!entitled.entitled) return error(await x.lost(record));
     // As on a link: the same account under another controller.
     let control;
     try {
@@ -673,13 +815,19 @@ export function createRouter(x: IssuerInternals): (request: Request) => Promise<
     } catch {
       return error("read_failed");
     }
-    if (control.changed) return error(await x.controllerLost(record));
+    if (control.changed) return controlChanged(record);
     const content = await x.renderContent(record, holder, false);
     const file = await provider.passFile({ token: x.token(record.tokenId), owner: holder, content });
     // The record was read before the chain was. If the pass went dark or was
     // retired while this request rendered it live, the live file is not
-    // served, and the provider is told the dark pass again.
-    if ((await x.settled(record)) !== "live") return error("not_owner");
+    // served, and the provider is told the dark pass again. A pass that
+    // went dark was found short by another read: not_owner. A URL that was
+    // retired (a claim, its holder's rotation request, or its acquisition
+    // URLs replaced) no longer resolves, which is what it answers from now
+    // on and no verdict on its holder: unknown_capability.
+    const now = await x.settled(record, { kind: "download", name: binding.name });
+    if (now === "dark") return error("not_owner");
+    if (now !== "live") return error("unknown_capability");
     const headers: Record<string, string> = { "Content-Type": file.contentType, "Cache-Control": "no-store" };
     if (file.filename) headers["Content-Disposition"] = `attachment; filename="${file.filename.replace(/["\\\r\n]/g, "")}"`;
     return new Response(typeof file.body === "string" ? file.body : new Uint8Array(file.body), { status: 200, headers });
