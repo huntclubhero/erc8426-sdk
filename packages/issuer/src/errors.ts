@@ -8,9 +8,11 @@ import { statusForError, type WalletPassErrorCode } from "@erc8426/core";
 ///  or approved for, the token (`capability.relayer`). It is a state of the
 ///  token the holder can change (remove the approval), not a verdict on the
 ///  holder, so never 403.
-///  `control_changed` (409) is the standard's code for a request on a
-///  capability URL whose read finds that control of the account has changed
-///  while the account is still entitled (`contractAccounts.readController`).
+///  `control_changed` (409) is the code that the standard's text, as revised
+///  in its discussion and not yet merged into the published Draft, gives a
+///  request on a capability URL whose read finds that control of the account
+///  has changed while the account is still entitled
+///  (`contractAccounts.readController`).
 ///  The account holds the token, so it is never 403 either: the retry is
 ///  with the URLs the account's next claim is served. It is kept here and
 ///  not in core's shared list, since only an issuer's capability URLs answer
